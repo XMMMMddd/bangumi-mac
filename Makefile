@@ -13,7 +13,7 @@ SDK ?= $(shell xcrun --sdk macosx26.5 --show-sdk-path 2>/dev/null || xcrun --sdk
 
 .PHONY: build run chrome-host artwork release
 
-build: $(SOURCES) $(WATCH_SHARED) Sources/ChromeHost/ChromeHost.swift Resources/BilibiliBangumiMap.json Info.plist artwork
+build: $(SOURCES) $(WATCH_SHARED) Sources/ChromeHost/ChromeHost.swift Resources/BilibiliBangumiMap.json Info.plist LICENSE artwork
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Helpers" "$(APP)/Contents/Resources"
 	@set -eu; \
 	obj=$$(mktemp -d); trap 'rm -rf "$$obj"' EXIT; \
@@ -29,6 +29,7 @@ build: $(SOURCES) $(WATCH_SHARED) Sources/ChromeHost/ChromeHost.swift Resources/
 	cp Info.plist "$(APP)/Contents/Info.plist"
 	cp "$(ARTWORK)/BangumiIcon.icns" "$(ARTWORK)/MenuBarTemplate.png" "$(APP)/Contents/Resources/"
 	cp Resources/BilibiliBangumiMap.json Resources/BilibiliBangumiMap-Attribution.txt "$(APP)/Contents/Resources/"
+	cp LICENSE "$(APP)/Contents/Resources/"
 	rsync -a --delete ChromeExtension/ "$(APP)/Contents/Resources/ChromeExtension/"
 	codesign --force --sign "$(SIGN_IDENTITY)" "$(CHROME_HOST)"
 	codesign --force --sign "$(SIGN_IDENTITY)" "$(APP)"

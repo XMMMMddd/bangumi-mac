@@ -53,4 +53,10 @@ App 运行时可从 macOS 菜单栏查看待同步队列和最近同步的分集
 
 手机和 Chrome 登录同一个 B 站账号后，扩展会在 Chrome 启动时自动筛查最近 90 条观看历史，并每隔约 5 分钟检查更新。已看完或断点达到观看比例的动画会送到 Mac App 的「待确认」。Dock 图标有红色数字时，点击图标即可打开「待确认」，核对后点「确认看过」。从历史读到的断点只用于筛选。如果 B 站只保留了最近一集的记录，扩展只会列出那一集。
 
-在 Chrome 中打开自己的 B 站「追番追剧」页面，可通过扩展读取追番列表，再到 Mac App 的「导入 B 站追番」核对并导入。条目对照表改编自 [Bangumi Data](https://github.com/bangumi-data/bangumi-data)，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可。
+在 Chrome 中打开自己的 B 站「追番追剧」页面，可通过扩展读取追番列表，再到 Mac App 的「导入 B 站追番」核对并导入。
+
+## 开源许可
+
+Bangumi Mac 的项目源码和图标采用 [MIT 许可证](LICENSE)。
+
+B 站与 Bangumi 的条目对照表改编自 [Bangumi Data](https://github.com/bangumi-data/bangumi-data)，适用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。见[数据署名](Resources/BilibiliBangumiMap-Attribution.txt)。
