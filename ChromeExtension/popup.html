@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Bangumi Mac</title>
+<link rel="stylesheet" href="popup.css">
+<h1>Bangumi Mac</h1>
+<p id="status" role="status">正在检查连接…</p>
+<p id="last"></p>
+<p id="episode-status" role="status">正在识别当前分集…</p>
+<button id="mark" disabled>设为在看并标记本集</button>
+<button id="refresh">检查连接</button>
+<p id="mark-status" role="status" hidden></p>
+<section class="threshold">
+  <div class="threshold-label">
+    <label for="watch-percent">自动标记看过的比例</label>
+    <output id="watch-percent-value" for="watch-percent"></output>
+  </div>
+  <input id="watch-percent" type="range" disabled>
+  <p id="watch-percent-error" role="status" hidden></p>
+</section>
+<section id="follow-section" hidden>
+  <hr>
+  <button id="import-follows" disabled>读取全部 B 站追番</button>
+  <p id="follow-status" role="status" hidden></p>
+</section>
+<p id="history-status" role="status">B 站历史候选会送到 Mac App 的「待确认」。</p>
+<script src="coverage.js"></script>
+<script src="popup.js"></script>
+</html>

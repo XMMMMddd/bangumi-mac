@@ -1,0 +1,9 @@
+:root { color-scheme: light dark; font: 13px system-ui, sans-serif; }
+body { width: 240px; margin: 0; padding: 16px; }
+h1 { font-size: 15px; margin: 0 0 10px; }
+p { line-height: 1.5; }
+button { font: inherit; }
+.threshold { margin-top: 14px; padding-top: 12px; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); }
+.threshold-label { display: flex; justify-content: space-between; gap: 8px; }
+#watch-percent-value { font-variant-numeric: tabular-nums; }
+#watch-percent { display: block; width: 100%; margin: 6px 0 0; }

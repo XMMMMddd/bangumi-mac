@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "Bangumi Mac",
+  "version": "1.0.3",
+  "description": "B 站番剧累计播放达到设定比例后自动同步到 Bangumi Mac，默认 50%。",
+  "permissions": [
+    "storage",
+    "nativeMessaging",
+    "alarms"
+  ],
+  "host_permissions": ["https://api.bilibili.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://space.bilibili.com/*/bangumi", "https://space.bilibili.com/*/bangumi/"],
+      "js": ["follow-list.js"]
+    },
+    {
+      "matches": [
+        "https://www.bilibili.com/bangumi/play/*",
+        "https://www.bilibili.com/video/*"
+      ],
+      "js": [
+        "coverage.js",
+        "relay.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.bilibili.com/bangumi/play/*",
+        "https://www.bilibili.com/video/*"
+      ],
+      "js": [
+        "coverage.js",
+        "bilibili-video.js",
+        "bilibili.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    }
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz2zRzDo/G6+cB688MlFRwGrOA7qZAw9VzVY6yFVXuiDYE5Ufxi+/aM1Hef5/aLvpR9OiA8YowyHGQav72JgJXuj39j+o/eQ0jAWl3BNIWQfvpZE3Rv1b14UXFEaHfdmd8DKApNwsNpjFzai9fV0gOkK+0xPm1v27ImhTuOx/tWhh78BpTCHgzRgCL49r608cxR78gwYD4/QKT7+siMM41PYhqfqUofoEHMT99PLHfxaVLUs6FLl4e3UXlcPopYn5rJEurWgkjCkH2e36rVgIvz68za7dlM6Fh3xh1QiReJ83r1MPa+3UmnsLnJYAvRPrWcSR3rBlI5V07JEG9828qQIDAQAB"
+}

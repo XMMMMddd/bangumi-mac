@@ -1,0 +1,7 @@
+BilibiliBangumiMap.json derives from Bangumi Data 0.3.239.
+It retains Bilibili media IDs, corresponding Bangumi subject IDs, and display titles.
+
+Bangumi Data contributors
+https://github.com/bangumi-data/bangumi-data
+Creative Commons Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/
