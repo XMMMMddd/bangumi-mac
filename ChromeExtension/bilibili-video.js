@@ -1,14 +1,15 @@
 globalThis.BangumiMacBilibiliVideo = (() => {
   const metadata = new Map();
   const positive = value => Number.isSafeInteger(value) && value > 0;
-  const clip = /预告|預告|解说|解說|吐槽|速看|一口气|一口氣|剪辑|剪輯|混剪|片段|试看|試看|二创|二創|(?:^|\W)(?:PV|CM|OP|ED|MAD|AMV)(?:\W|$)/i;
+  const clip = /预告|預告|解说|解說|吐槽|速看|一口气|一口氣|剪辑|剪輯|混剪|片段|试看|試看|二创|二創|总集篇|總集篇|総集編|点赞关注|點讚關注|感谢观看|感謝觀看|(?:^|\W)(?:PV|CM|OP|ED|MAD|AMV|recap|trailer)(?:\W|$)/i;
   const episode = /第\s*[0-9０-９]+\s*[集话話]|(?:^|[\s【〖[(（])EP[ ._-]*[0-9０-９]+(?![0-9０-９])/i;
   const episodeTotal = /(?:全|共)\s*([0-9]+)\s*[集话話]/;
   const movie = /剧场版|劇場版|电影|電影|映画|长片|長片|全片|\b(?:movie|film)\b/i;
-  const numberedPart = /^\s*(?:P\s*)?[0-9０-９]+\s*$/i;
+  const numberedPart = /^\s*(?:(?:P\s*)?[0-9０-９]+|[（(]\s*[0-9０-９]{1,4}\s*[)）])\s*$/i;
+  const updateNotice = /^\s*(?:[周週]更|[（(]\s*[周週]更\s*[)）])\s*$/;
 
   function hasEpisodeHint(title, part) {
-    return !clip.test(title) && !clip.test(part) &&
+    return !clip.test(title) && !clip.test(part) && !updateNotice.test(part) &&
       (episode.test(title) || episode.test(part) || numberedPart.test(part) ||
         episodeTotal.test(title.normalize('NFKC')));
   }
@@ -62,10 +63,11 @@ globalThis.BangumiMacBilibiliVideo = (() => {
     const part = page.part ?? '';
     const multipart = data.pages.length > 1;
     const feature = [title, part, data.tname ?? ''].some(label => movie.test(label));
-    const explicitPart = numberedPart.test(part) || episode.test(part);
-    const eligible = !clip.test(title) && !clip.test(part) && !(feature && multipart) &&
-      (multipart ? explicitPart : episode.test(title) || episode.test(part));
     const declaredEpisodes = Number(title.normalize('NFKC').match(episodeTotal)?.[1]);
+    const explicitPart = numberedPart.test(part) || episode.test(part);
+    const namedPart = declaredEpisodes > 1 && (part.match(/\p{L}/gu)?.length ?? 0) >= 2;
+    const eligible = !clip.test(title) && !clip.test(part) && !updateNotice.test(part) && !(feature && multipart) &&
+      (multipart ? explicitPart || namedPart : episode.test(title) || episode.test(part));
     const numberedEpisodes = episode.test(part) &&
       data.pages.some(other => other !== page && episode.test(other.part ?? ''));
     const useEpisodeLimit = eligible && multipart && !feature && (declaredEpisodes > 1 || numberedEpisodes);

@@ -75,6 +75,11 @@ struct BangumiAPI: Sendable {
         return BangumiPage(data: page.data, total: page.total, offset: offset)
     }
 
+    func episodeComments(for id: Int) async throws -> [EpisodeComment] {
+        let publicAPI = BangumiAPI(baseURL: URL(string: "https://next.bgm.tv")!, token: nil, session: session)
+        return try await publicAPI.decode(["p1", "episodes", "\(id)", "comments"])
+    }
+
     func episodes(for id: Int) async throws -> [Episode] {
         var episodes: [Episode] = []
         var offset = 0
@@ -137,15 +142,25 @@ struct BangumiAPI: Sendable {
     }
 
     func episodeCollections(for subjectID: Int) async throws -> [Int: Int] {
-        var types: [Int: Int] = [:]
+        try await mainEpisodeCollections(for: subjectID).mapValues(\.type)
+    }
+
+    func mainEpisodeCollections(for subjectID: Int) async throws -> [Int: EpisodeCollection] {
+        var entries: [Int: EpisodeCollection] = [:]
         var offset = 0
+        var total: Int?
         repeat {
             let page: BangumiPage<EpisodeCollection> = try await decode(
                 ["v0", "users", "-", "collections", "\(subjectID)", "episodes"],
                 query: ["episode_type": "0", "limit": "100", "offset": "\(offset)"]
             )
-            for entry in page.data { types[entry.episode.id] = entry.type }
-            guard let next = page.nextOffset, next > offset else { return types }
+            if total == nil { total = page.total }
+            guard page.offset == offset, page.total == total else { throw Failure.invalidData }
+            for entry in page.data { entries[entry.episode.id] = entry }
+            guard let next = page.nextOffset else {
+                guard entries.count == total else { throw Failure.invalidData }
+                return entries
+            }
             offset = next
         } while true
     }
@@ -162,22 +177,30 @@ struct BangumiAPI: Sendable {
 
     @MainActor
     func completeEpisodes(_ episodeIDs: [Int], subjectID: Int, user: BangumiUser, finish: Bool,
-                          isCurrentAccount: () -> Bool) async throws {
+                          isCurrentAccount: () -> Bool, onChange: (Set<CollectionStatus>, [Int]) -> Void) async throws {
+        var affected = Set<CollectionStatus>()
+        var completed: [Int] = []
+        defer { if !affected.isEmpty { onChange(affected, completed) } }
         guard isCurrentAccount() else { return }
         let existing = try await collection(for: user, subjectID: subjectID)
         guard isCurrentAccount() else { return }
+        let current = existing?.type ?? .watching
         if existing == nil {
             try await save(CollectionEdit(type: .watching), subjectID: subjectID, creating: true)
+            affected.insert(.watching)
         }
         guard isCurrentAccount() else { return }
         if !episodeIDs.isEmpty {
             let edit = EpisodeBatchEdit(episodeIDs: episodeIDs)
             _ = try await request(["v0", "users", "-", "collections", "\(subjectID)", "episodes"],
                                   method: "PATCH", body: JSONEncoder().encode(edit))
+            completed = episodeIDs
+            affected.insert(current)
         }
         guard isCurrentAccount() else { return }
-        if finish && existing?.type != .watched {
+        if finish && current != .watched {
             try await save(CollectionEdit(type: .watched), subjectID: subjectID)
+            affected.formUnion([current, .watched])
         }
     }
 
@@ -192,24 +215,52 @@ struct BangumiAPI: Sendable {
         }
     }
 
-    enum WatchResult { case synced, needsCollection, accountChanged }
+    func hasWatched(subjectID: Int, episodeID: Int?, user: BangumiUser) async throws -> Bool {
+        let collection = try await collection(for: user, subjectID: subjectID)
+        if collection?.type == .watched { return true }
+        guard let episodeID else { return false }
+        return try await episodeCollectionType(episodeID) == 2
+    }
+
+    enum WatchResult { case synced, alreadyWatched, needsCollection, accountChanged }
 
     @MainActor
     func syncWatchedEpisode(subjectID: Int, episodeID: Int, user: BangumiUser, addToWatching: Bool,
-                            setWatching: Bool = false, isCurrentAccount: () -> Bool) async throws -> WatchResult {
+                            setWatching: Bool = false, isCurrentAccount: () -> Bool,
+                            onChange: (Set<CollectionStatus>, EpisodeProgressUpdate?) -> Void) async throws -> WatchResult {
+        var affected = Set<CollectionStatus>()
+        var progressUpdate: EpisodeProgressUpdate?
+        defer { if !affected.isEmpty { onChange(affected, progressUpdate) } }
         guard isCurrentAccount() else { return .accountChanged }
         let existing = try await collection(for: user, subjectID: subjectID)
         guard isCurrentAccount() else { return .accountChanged }
+        if existing?.type == .watched { return .alreadyWatched }
+        let progress = existing == nil ? nil : try? await mainEpisodeCollections(for: subjectID)
+        try Task.checkCancellation()
+        guard isCurrentAccount() else { return .accountChanged }
+        let status: Int?
+        if let progress { status = progress[episodeID]?.type }
+        else { status = try await episodeCollectionType(episodeID) }
+        guard isCurrentAccount() else { return .accountChanged }
+        if status == 2 { return .alreadyWatched }
+        let current = existing?.type ?? .watching
         if existing == nil {
             guard addToWatching || setWatching else { return .needsCollection }
             try await save(CollectionEdit(type: .watching), subjectID: subjectID, creating: true)
-        } else if setWatching && existing?.type != .watching {
+            affected.insert(.watching)
+        } else if setWatching && current != .watching {
             try await save(CollectionEdit(type: .watching), subjectID: subjectID)
+            affected.formUnion([current, .watching])
         }
         guard isCurrentAccount() else { return .accountChanged }
-        let status = try await episodeCollectionType(episodeID)
-        guard isCurrentAccount() else { return .accountChanged }
-        if status != 2 { try await setEpisodeWatched(true, episodeID: episodeID) }
+        try await setEpisodeWatched(true, episodeID: episodeID)
+        affected.insert(setWatching ? .watching : current)
+        if let progress {
+            let watched = Set(progress.values.filter { $0.type == 2 }.map(\.episode.id))
+            progressUpdate = EpisodeProgressUpdate(watchedIDs: watched, changes: [episodeID: true])
+        } else if existing == nil {
+            progressUpdate = EpisodeProgressUpdate(watchedIDs: [], changes: [episodeID: true])
+        }
         return .synced
     }
 

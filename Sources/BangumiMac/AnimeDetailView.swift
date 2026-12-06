@@ -12,10 +12,13 @@ struct AnimeDetailView: View {
     @State private var collectionReady = false
     @State private var collectionLoading = false
     @State private var progressReady = false
+    @State private var collectionRequest = UUID()
     @State private var writing = false
     @State private var completing = false
     @State private var editingReview = false
     @State private var readingComments = false
+    @State private var subjectWebsite: SubjectWebsite?
+    @State private var discussionEpisode: Episode?
     @State private var contentError: String?
     @State private var episodeError: String?
     @State private var collectionError: String?
@@ -64,7 +67,7 @@ struct AnimeDetailView: View {
             .disabled(loading || collectionLoading || writing)
         }
         .task { await loadContent() }
-        .task { await loadCollection() }
+        .task(id: account.collectionEdits.date(forSubject: subjectID)) { await loadCollection() }
         .sheet(isPresented: $editingReview) {
             if let collection {
                 ReviewEditor(collection: collection) { edit in await saveReview(edit) }
@@ -72,6 +75,18 @@ struct AnimeDetailView: View {
         }
         .sheet(isPresented: $readingComments) {
             if let anime { SubjectCommentsView(anime: anime) }
+        }
+        .sheet(item: $subjectWebsite) { website in
+            if let anime {
+                BangumiWebsiteSheet(
+                    title: website == .overview ? "Bangumi 条目" : "作品讨论",
+                    subtitle: anime.title,
+                    url: website == .overview ? anime.webURL : anime.webURL.appending(component: "board")
+                )
+            }
+        }
+        .sheet(item: $discussionEpisode) { episode in
+            EpisodeDiscussionView(episode: episode)
         }
     }
 
@@ -104,10 +119,12 @@ struct AnimeDetailView: View {
                     Text(error).font(.callout).foregroundStyle(.red)
                 }
                 HStack(spacing: 14) {
-                    Link("Bangumi 条目", destination: anime.webURL)
+                    Button("Bangumi 条目") { subjectWebsite = .overview }
+                        .buttonStyle(.link)
                     Button("看短评") { readingComments = true }
                         .buttonStyle(.link)
-                    Link("看讨论", destination: anime.webURL.appending(component: "board"))
+                    Button("看讨论") { subjectWebsite = .discussion }
+                        .buttonStyle(.link)
                     if let searchURL = anime.bilibiliSearchURL {
                         Button {
                             Task { await openBilibiliSearch(searchURL) }
@@ -159,7 +176,7 @@ struct AnimeDetailView: View {
                 }
                 if writing { ProgressView().controlSize(.small) }
             }
-            .disabled(writing || collectionLoading)
+            .disabled(!canEditCollection)
         }
     }
 
@@ -214,8 +231,12 @@ struct AnimeDetailView: View {
     }
 
     private func canComplete(_ plan: EpisodeCompletion) -> Bool {
-        !loading && episodeError == nil && !collectionLoading && !writing && collectionReady && (collection == nil || progressReady) &&
+        !loading && episodeError == nil && canEditCollection && (collection == nil || progressReady) &&
             (!plan.episodeIDs.isEmpty || (plan.finishesSubject && collection?.type != .watched))
+    }
+
+    private var canEditCollection: Bool {
+        account.user != nil && collectionReady && !collectionLoading && !writing
     }
 
     private func episodeRow(_ episode: Episode) -> some View {
@@ -231,7 +252,7 @@ struct AnimeDetailView: View {
                         .foregroundStyle(watched ? Color.accentColor : Color.secondary)
                 }
                 .buttonStyle(.borderless)
-                .disabled(writing || collectionLoading)
+                .disabled(!canEditCollection)
                 .help(watched ? "撤销看过" : "标为看过")
                 .accessibilityLabel(watched ? "第 \(number) 集，撤销看过" : "第 \(number) 集，标为看过")
             }
@@ -244,9 +265,12 @@ struct AnimeDetailView: View {
             if let date = episode.airdate, !date.isEmpty {
                 Text(date).font(.caption).foregroundStyle(.secondary)
             }
-            Link(destination: episode.webURL) {
-                Image(systemName: "bubble.left").foregroundStyle(.secondary)
+            Button {
+                discussionEpisode = episode
+            } label: {
+                Image(systemName: "bubble.left").foregroundStyle(Color.accentColor)
             }
+            .buttonStyle(.borderless)
             .help("查看分集讨论")
             .accessibilityLabel("第 \(number) 集讨论")
         }
@@ -278,50 +302,62 @@ struct AnimeDetailView: View {
     }
 
     private func loadCollection() async {
-        guard let user = account.user else { return }
+        guard let user = account.user, !Task.isCancelled else { return }
         let api = account.api
+        let generation = account.generation
+        let editedAt = account.collectionEdits.date(forSubject: subjectID)
+        let request = UUID()
+        collectionRequest = request
         collectionLoading = true
-        collectionReady = false
-        progressReady = false
         collectionError = nil
-        defer { collectionLoading = false }
+        var didReadCollection = false
+        defer { if collectionRequest == request { collectionLoading = false } }
+
+        func isCurrent() -> Bool {
+            collectionRequest == request && account.generation == generation &&
+                account.collectionEdits.date(forSubject: subjectID) == editedAt && !Task.isCancelled
+        }
 
         do {
             let item = try await api.collection(for: user, subjectID: subjectID)
-            try Task.checkCancellation()
+            guard isCurrent() else { return }
             collection = item
+            didReadCollection = true
             collectionReady = true
             if item == nil {
                 episodeTypes = [:]
+                progressReady = false
             } else {
                 let values = try await api.episodeCollections(for: subjectID)
-                try Task.checkCancellation()
+                guard isCurrent() else { return }
                 episodeTypes = values
                 progressReady = true
             }
         } catch {
-            if !Task.isCancelled { collectionError = error.localizedDescription }
+            guard isCurrent() else { return }
+            collectionReady = didReadCollection
+            progressReady = false
+            collectionError = error.localizedDescription
         }
     }
 
     private func changeStatus(to type: CollectionStatus) async {
-        guard !writing, !collectionLoading, collectionReady, account.user != nil, collection?.type != type else { return }
+        let previous = collection?.type
+        guard canEditCollection, previous != type else { return }
         writing = true
         writeError = nil
         defer { writing = false }
         let generation = account.generation
         do {
-            try await account.api.save(CollectionEdit(type: type), subjectID: subjectID, creating: collection == nil)
-            account.collectionChanged(in: generation)
-            guard account.generation == generation else { return }
-            await loadCollection()
+            try await account.api.save(CollectionEdit(type: type), subjectID: subjectID, creating: previous == nil)
+            account.collectionChanged(subjectID: subjectID, categories: Set([previous, type].compactMap { $0 }), in: generation)
         } catch {
             writeError = error.localizedDescription
         }
     }
 
     private func changeEpisode(_ episode: Episode, watched: Bool) async {
-        guard !writing, !collectionLoading, progressReady, account.user != nil else { return }
+        guard canEditCollection, progressReady, let status = collection?.type else { return }
         writing = true
         writeError = nil
         completionMessage = nil
@@ -330,8 +366,9 @@ struct AnimeDetailView: View {
         let generation = account.generation
         do {
             try await account.api.setEpisodeWatched(watched, episodeID: episode.id)
-            account.collectionChanged(in: generation)
             guard account.generation == generation else { return }
+            let progress = episodeProgressUpdate([episode.id: watched])
+            account.collectionChanged(subjectID: subjectID, categories: [status], progress: progress, in: generation)
             episodeTypes[episode.id] = watched ? 2 : 0
         } catch {
             writeError = error.localizedDescription
@@ -351,6 +388,10 @@ struct AnimeDetailView: View {
             try await account.api.completeEpisodes(plan.episodeIDs, subjectID: subjectID, user: user,
                                                    finish: plan.finishesSubject) {
                 account.generation == generation && !Task.isCancelled
+            } onChange: { categories, completed in
+                let changes = Dictionary(uniqueKeysWithValues: completed.map { ($0, true) })
+                let progress = completed.isEmpty ? nil : episodeProgressUpdate(changes)
+                account.collectionChanged(subjectID: subjectID, categories: categories, progress: progress, in: generation)
             }
             guard account.generation == generation, !Task.isCancelled else { return }
             for id in plan.episodeIDs { episodeTypes[id] = 2 }
@@ -359,12 +400,14 @@ struct AnimeDetailView: View {
             guard account.generation == generation, !Task.isCancelled else { return }
             completionError = "标记未完成。\(error.localizedDescription) 请核对分集后重试。"
         }
-        account.collectionChanged(in: generation)
-        await loadCollection()
+    }
+
+    private func episodeProgressUpdate(_ changes: [Int: Bool]) -> EpisodeProgressUpdate {
+        EpisodeProgressUpdate(watchedIDs: Set(episodeTypes.compactMap { $0.value == 2 ? $0.key : nil }), changes: changes)
     }
 
     private func saveReview(_ edit: CollectionEdit) async -> String? {
-        guard !writing, !collectionLoading, collection != nil, account.user != nil else {
+        guard canEditCollection, let status = collection?.type else {
             return "请先连接账号并收藏这部番剧。"
         }
         writing = true
@@ -373,9 +416,7 @@ struct AnimeDetailView: View {
         let generation = account.generation
         do {
             try await account.api.save(edit, subjectID: subjectID)
-            account.collectionChanged(in: generation)
-            guard account.generation == generation else { return nil }
-            await loadCollection()
+            account.collectionChanged(subjectID: subjectID, categories: [status], in: generation)
             return nil
         } catch {
             return error.localizedDescription
@@ -449,4 +490,10 @@ private struct ReviewEditor: View {
         saving = false
         if error == nil { dismiss() }
     }
+}
+
+private enum SubjectWebsite: String, Identifiable {
+    case overview, discussion
+
+    var id: Self { self }
 }

@@ -26,9 +26,9 @@ final class OverviewModel {
         }
 
         let cache = CollectionCache.shared
-        if snapshot == nil {
-            let cached = await cache.overview(for: user.username)
-            guard isCurrent() else { return }
+        let cached = await cache.overview(for: user.username)
+        guard isCurrent() else { return }
+        if let cached, snapshot.map({ $0.dataCheckedAt < cached.dataCheckedAt }) ?? true {
             snapshot = cached
         }
         if snapshot?.hasCollectionStatuses != true {
@@ -38,14 +38,24 @@ final class OverviewModel {
         }
 
         let now = Date.now
-        if force || snapshot.map({ $0.hasCollectionStatuses && $0.checkedAt > account.collectionEditedAt &&
-            now.timeIntervalSince($0.checkedAt) < CollectionSnapshot.refreshInterval }) != true {
+        let edits = account.collectionEdits
+        let canApplyEdits = snapshot.map { $0.hasCollectionDetails && $0.checkedAt > edits.unscopedEdit } == true
+        let changedIDs = snapshot.map { edits.subjectsEdited(since: $0.dataCheckedAt) } ?? []
+        let expired = snapshot.map { now.timeIntervalSince($0.checkedAt) >= CollectionSnapshot.refreshInterval } ?? true
+        let reload = force || !canApplyEdits || (changedIDs.isEmpty && expired)
+        if reload || !changedIDs.isEmpty {
             do {
-                let rows = try await account.api.animationCollections(for: user)
+                let api = account.api
+                var refreshed: OverviewSnapshot
+                if !reload, let snapshot {
+                    let edits = try await Self.updatedCollections(changedIDs, for: user, api: api)
+                    refreshed = snapshot.applying(edits, replacing: changedIDs, checkedAt: now)
+                } else {
+                    let rows = try await api.animationCollections(for: user)
+                    refreshed = OverviewSnapshot(collections: rows, checkedAt: now)
+                }
                 guard isCurrent() else { return }
-                var refreshed = OverviewSnapshot(collections: rows, checkedAt: now)
-                if let old = snapshot, let followed = old.followed,
-                   Set(followed.map(\.id)) == Set(rows.map(\.id)) {
+                if let old = snapshot, Set((old.followed ?? []).map(\.id)) == Set((refreshed.followed ?? []).map(\.id)) {
                     refreshed.updates = old.updates
                 }
                 snapshot = refreshed
@@ -67,6 +77,29 @@ final class OverviewModel {
         overview.updates = updates
         snapshot = overview
         await cache.storeOverview(overview, for: user.username)
+    }
+
+    nonisolated private static func updatedCollections(_ ids: [Int], for user: BangumiUser,
+                                                        api: BangumiAPI) async throws -> [AnimeCollection] {
+        var rows: [AnimeCollection] = []
+        let batchSize = 4
+        for start in stride(from: 0, to: ids.count, by: batchSize) {
+            try Task.checkCancellation()
+            let batch = ids[start..<min(start + batchSize, ids.count)]
+            try await withThrowingTaskGroup(of: AnimeCollection?.self) { group in
+                for id in batch {
+                    group.addTask {
+                        let row = try await api.collection(for: user, subjectID: id)
+                        if let row, row.id != id { throw BangumiAPI.Failure.invalidData }
+                        return row
+                    }
+                }
+                for try await row in group {
+                    if let row { rows.append(row) }
+                }
+            }
+        }
+        return rows
     }
 
     nonisolated static func scheduledUpdates(day: String, upcoming: [String], now: Date,

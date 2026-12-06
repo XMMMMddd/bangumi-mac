@@ -124,6 +124,25 @@ struct SubjectComment: Decodable, Identifiable, Sendable {
     }
 }
 
+struct EpisodeComment: Decodable, Identifiable, Sendable {
+    let id: Int
+    let content: String
+    let createdAt: TimeInterval
+    let state: Int
+    let user: BangumiUser?
+    let replies: [EpisodeComment]?
+
+    var author: String {
+        if let nickname = user?.nickname, !nickname.isEmpty { return nickname }
+        return user?.username ?? "Bangumi 用户"
+    }
+
+    var date: Date? { createdAt > 0 ? Date(timeIntervalSince1970: createdAt) : nil }
+    var isFolded: Bool { state == 8 }
+    var canReply: Bool { state == 0 && !content.isEmpty }
+    var visibleReplies: [EpisodeComment] { (replies ?? []).filter { !$0.content.isEmpty } }
+}
+
 struct AiringDay: Decodable, Identifiable, Sendable {
     struct Weekday: Decodable, Sendable {
         let id: Int
@@ -141,6 +160,8 @@ struct Episode: Codable, Identifiable, Sendable {
     let name: String
     let nameCn: String?
     let airdate: String?
+    var ep: Double? = nil
+    var durationSeconds: Int? = nil
 
     var title: String { nameCn.flatMap { $0.isEmpty ? nil : $0 } ?? name }
     var webURL: URL { URL(string: "https://bgm.tv/ep/\(id)")! }
@@ -154,13 +175,26 @@ struct AnimeCollection: Decodable, Identifiable, Sendable {
     let comment: String?
     let epStatus: Int
     let `private`: Bool
+    let updatedAt: String?
 
     var id: Int { subjectId }
+
+    var updatedDate: Date? {
+        guard let updatedAt else { return nil }
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(updatedAt)) ??
+            (try? Date.ISO8601FormatStyle().parse(updatedAt))
+    }
 }
 
 struct EpisodeCollection: Decodable, Sendable {
     let episode: Episode
     let type: Int
+    let updatedAt: TimeInterval?
+
+    var watchedDate: Date? {
+        guard type == 2, let updatedAt, updatedAt.isFinite, updatedAt > 0 else { return nil }
+        return Date(timeIntervalSince1970: updatedAt)
+    }
 }
 
 struct CollectionEdit: Encodable, Sendable {

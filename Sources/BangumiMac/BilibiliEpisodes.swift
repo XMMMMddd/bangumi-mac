@@ -7,10 +7,12 @@ struct BilibiliEpisode: Sendable {
     let number: Double
     let releaseDate: String?
     let total: Int?
-    let airing: Bool
     let isFeature: Bool
     var isUpload = false
     var hasEpisodeNumber = true
+    var mediaID: Int? = nil
+    var parts: [EpisodeAlignment.Source] = []
+    var uploadSeriesKey: String? = nil
 }
 
 struct BilibiliEpisodes: Sendable {
@@ -38,9 +40,24 @@ struct BilibiliEpisodes: Sendable {
             let title: String
             let longTitle: String?
             let duration: Double?
+            let pubTime: Int?
+
+            var number: Double? {
+                guard let number = Double(title.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      number.isFinite, number > 0 else { return nil }
+                return number
+            }
+
+            var alignmentPart: EpisodeAlignment.Source {
+                .init(id: id, number: number, title: longTitle,
+                      date: pubTime.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0)) : nil },
+                      duration: duration.map { $0 / 1000 },
+                      excluded: EpisodeAlignment.isExtra(title) || EpisodeAlignment.isExtra(longTitle ?? ""))
+            }
         }
 
         let seasonId: Int
+        let mediaId: Int?
         let seasonTitle: String
         let jpTitle: String?
         let total: Int?
@@ -52,7 +69,6 @@ struct BilibiliEpisodes: Sendable {
     private struct SeasonInfo: Decodable, Sendable {
         struct Publish: Decodable, Sendable {
             let releaseDate: String?
-            let isFinish: Int?
         }
         let seasonId: Int
         let publish: Publish?
@@ -73,18 +89,22 @@ struct BilibiliEpisodes: Sendable {
             throw Failure.episodeNotFound
         }
         let label = episode.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parsedNumber = Double(label)
+        let parsedNumber = episode.number
         let wholeFilm = ["全片", "正片", "本篇", "完整版", "全1话", "全1集"].contains(label)
         let isFeature = season.episodes.count == 1 && season.total == 1 &&
             (wholeFilm || (parsedNumber == 1 && (season.type == 2 || season.showSeasonType == 2)))
         guard [1, 4].contains(season.type) || (season.type == 2 && isFeature) else {
             throw Failure.episodeNotFound
         }
+        let alignmentParts = season.episodes.map(\.alignmentPart)
         let number: Double
         if isFeature {
             number = 1
-        } else if let parsed = parsedNumber, parsed.isFinite, parsed > 0 {
+        } else if let parsed = parsedNumber {
             number = parsed
+        } else if let index = alignmentParts.firstIndex(where: { $0.id == episodeID && !$0.excluded }),
+                  episode.longTitle?.isEmpty == false {
+            number = Double(index + 1)
         } else {
             throw Failure.episodeNotFound
         }
@@ -97,7 +117,8 @@ struct BilibiliEpisodes: Sendable {
         return BilibiliEpisode(title: season.seasonTitle, originalTitle: season.jpTitle,
                                episodeTitle: episode.longTitle, number: number,
                                releaseDate: publish?.releaseDate, total: season.total,
-                               airing: publish?.isFinish == 0, isFeature: isFeature)
+                               isFeature: isFeature,
+                               hasEpisodeNumber: parsedNumber != nil, mediaID: season.mediaId, parts: alignmentParts)
     }
 
     private func resolveUpload(_ id: String, event: WatchEvent) async throws -> BilibiliEpisode {
@@ -139,34 +160,60 @@ struct BilibiliEpisodes: Sendable {
 
 struct WatchMatch: Codable, Sendable {
     let subjectID: Int
-    let offset: Double
+    var confirmedEpisodes: [Int: Int]? = nil
+    var offset: Double? = nil // Legacy bindings record an offset without the originally confirmed episode.
 
-    func targetEpisode(for source: BilibiliEpisode, in episodes: [Episode]) -> Episode? {
-        if source.isFeature && offset == 0 {
+    func targetEpisode(for sourceID: Int, details: BilibiliEpisode, in episodes: [Episode]) -> Episode? {
+        let confirmed = confirmedEpisodes ?? [:]
+        if details.isFeature && confirmed[sourceID] == nil {
             return episodes.count == 1 ? episodes.first : nil
         }
-        let matching = episodes.filter { abs($0.sort - (source.number + offset)) < 0.000001 }
-        return matching.count == 1 ? matching.first : nil
+        return EpisodeAlignment.target(for: sourceID, in: details.parts, episodes: episodes,
+                                       confirmed: confirmed, trustNumbering: (offset ?? 0) == 0)
+    }
+
+    func targetInAnotherUpload(for sourceID: Int, details: BilibiliEpisode, series: Anime,
+                               episodes: [Episode], needsCanonicalTitle: Bool) -> Episode? {
+        guard details.isUpload, let part = details.parts.first(where: { $0.id == sourceID && !$0.excluded }),
+              let duration = part.duration else { return nil }
+        if needsCanonicalTitle, ![series.name, series.title].map(Self.normalized).contains(details.uploadSeriesKey ?? "") {
+            return nil
+        }
+        if let total = details.total, let expected = series.episodeCount, total != expected { return nil }
+
+        let titled = EpisodeAlignment.target(for: sourceID, in: details.parts, episodes: episodes,
+                                            confirmed: [:], trustNumbering: false)
+        let target: Episode
+        if part.hasExplicitNumber, let number = part.number {
+            let numbered = episodes.filter { $0.sort == number || $0.ep == number }
+            guard let episode = numbered.first, numbered.count == 1,
+                  details.parts.count(where: { !$0.excluded && $0.number == number }) == 1,
+                  titled.map({ $0.id == episode.id }) != false else { return nil }
+            target = episode
+        } else {
+            guard let titled else { return nil }
+            target = titled
+        }
+
+        guard let runtime = target.durationSeconds, runtime > 0,
+              abs(duration - Double(runtime)) <= min(90, Double(runtime) * 0.10) else { return nil }
+        return target
     }
 
     static func automatic(for episode: BilibiliEpisode, candidates: [Anime]) -> Self? {
-        guard let date = episode.releaseDate, !date.isEmpty,
-              let total = episode.total, total > 0,
-              episode.number.rounded() == episode.number else { return nil }
+        guard let date = episode.releaseDate, !date.isEmpty else { return nil }
 
         let sourceTitles = Set([episode.title, episode.originalTitle ?? ""].map(normalized).filter { !$0.isEmpty })
         let matches = candidates.filter { anime in
             let titles = [anime.title, anime.name].map(normalized)
-            guard anime.type == 2, titles.contains(where: sourceTitles.contains), anime.airdate == date,
-                  let count = anime.episodeCount, episode.number <= Double(count) else { return false }
-            return count == total || (episode.airing && count > total)
+            return anime.type == 2 && titles.contains(where: sourceTitles.contains) && anime.airdate == date
         }
         guard matches.count == 1, let anime = matches.first else { return nil }
-        return WatchMatch(subjectID: anime.id, offset: 0)
+        return WatchMatch(subjectID: anime.id)
     }
 
     static func automaticUpload(for episode: BilibiliEpisode, candidates: [Anime], duration: Double) -> Self? {
-        guard episode.hasEpisodeNumber, duration >= 14 * 60, duration <= 65 * 60 else { return nil }
+        guard duration >= 14 * 60, duration <= 65 * 60 else { return nil }
         let source = normalized(episode.title)
         guard source.count >= 2 else { return nil }
         let matches = candidates.filter { anime in
@@ -174,7 +221,7 @@ struct WatchMatch: Codable, Sendable {
         }
         guard matches.count == 1, let anime = matches.first else { return nil }
         if let expected = episode.total, let count = anime.eps, count > 0, expected != count { return nil }
-        return WatchMatch(subjectID: anime.id, offset: 0)
+        return WatchMatch(subjectID: anime.id)
     }
 
     private static func normalized(_ title: String) -> String {

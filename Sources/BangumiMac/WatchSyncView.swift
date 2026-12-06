@@ -163,9 +163,7 @@ private struct WatchMatchEditor: View {
                                 .tag(Optional(episode.id))
                         }
                     }
-                    if item.episode?.hasEpisodeNumber == true {
-                        Toggle(item.event.videoID == nil ? "记住本季条目和集号差值" : "记住这份投稿的条目和集号差值", isOn: $remember)
-                    }
+                    Toggle("记住这集的对应关系", isOn: $remember)
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
@@ -201,8 +199,9 @@ private struct WatchMatchEditor: View {
             let list = try await api.episodes(for: subjectID)
             series = value
             episodes = list
-            if let episode = item.episode, episode.hasEpisodeNumber {
-                selectedEpisode = list.first(where: { $0.sort == episode.number })?.id
+            if let details = item.episode {
+                selectedEpisode = EpisodeAlignment.target(for: item.sourceEpisodeID, in: details.parts,
+                                                          episodes: list, confirmed: [:])?.id
             }
             if list.isEmpty { error = "这个条目没有正片分集。" }
         } catch {
@@ -212,11 +211,10 @@ private struct WatchMatchEditor: View {
 
     private func confirm() {
         guard let id = subjectID, id == series?.id, let selectedEpisode,
-              let episode = episodes.first(where: { $0.id == selectedEpisode }), let source = item.episode else { return }
-        let match = WatchMatch(subjectID: id, offset: episode.sort - source.number)
+              episodes.contains(where: { $0.id == selectedEpisode }) else { return }
         busy = true
         Task {
-            await sync.confirm(item, match: match, remember: remember, account: account)
+            await sync.confirm(item, subjectID: id, episodeID: selectedEpisode, remember: remember, account: account)
             busy = false
             dismiss()
         }

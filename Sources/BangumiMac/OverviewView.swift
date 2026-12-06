@@ -7,15 +7,31 @@ struct OverviewView: View {
         let day: String
     }
 
+    private struct QuarterlyLoadKey: Equatable {
+        let snapshotDate: Date?
+        let retry: Int
+        let activation: Int
+    }
+
+    private enum ViewingScope: Equatable {
+        case currentQuarter, quarter(ViewingQuarter), allTime
+    }
+
     @Environment(AccountSession.self) private var account
     @Environment(\.scenePhase) private var scenePhase
     @State private var model = OverviewModel()
+    @State private var quarterly = QuarterlyViewingModel()
     @State private var days = OverviewDate.nextSevenDays()
     @State private var selectedDay: String?
+    @State private var viewingScope = ViewingScope.currentQuarter
+    @State private var showAllQuarterTitles = false
+    @State private var quarterlyRetry = 0
+    @State private var activation = 0
     let openCollection: (CollectionStatus) -> Void
 
     private var today: String { days.first?.id ?? OverviewDate.day() }
     private var visibleDay: String { selectedDay ?? today }
+    private var currentQuarter: ViewingQuarter { ViewingQuarter(days.first?.date ?? .now) }
 
     var body: some View {
         Group {
@@ -49,11 +65,17 @@ struct OverviewView: View {
         .task(id: LoadKey(generation: account.generation, revision: account.collectionRevision, day: today)) {
             await refresh()
         }
+        .task(id: QuarterlyLoadKey(snapshotDate: model.snapshot?.dataCheckedAt, retry: quarterlyRetry, activation: activation)) {
+            guard let user = account.user, let snapshot = model.snapshot else { return }
+            await quarterly.refresh(titles: snapshot.followed ?? [], username: user.username, api: account.api,
+                                    edits: account.collectionEdits, resumeIDs: Set(resumeTitles(snapshot).map(\.id)))
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             updateDates()
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
+            activation += 1
             if today != OverviewDate.day() { updateDates() }
             else if !model.loading { Task { await refresh() } }
         }
@@ -90,7 +112,7 @@ struct OverviewView: View {
                     }
                 }
 
-                statistics(snapshot)
+                viewingStatistics(snapshot)
 
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 28) {
@@ -110,9 +132,18 @@ struct OverviewView: View {
         }
     }
 
-    private func continueWatching(_ snapshot: OverviewSnapshot) -> some View {
+    private func resumeTitles(_ snapshot: OverviewSnapshot) -> [OverviewSnapshot.Followed] {
         let source = snapshot.hasCollectionStatuses ? (snapshot.followed ?? []) : model.cachedWatching
-        let titles = source.filter(\.hasProgressToResume).prefix(3)
+        return Array(source.lazy.filter { $0.hasProgressToResume(watchedEpisodes: resumeCount($0)) }.prefix(3))
+    }
+
+    private func resumeCount(_ title: OverviewSnapshot.Followed) -> Int {
+        DatedEpisodeProgress.resumeCount(for: title, cached: quarterly.progress[title.id],
+                                         confirmed: account.collectionEdits.recentProgress(forSubject: title.id))
+    }
+
+    private func continueWatching(_ snapshot: OverviewSnapshot) -> some View {
+        let titles = resumeTitles(snapshot)
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
                 Text("继续追番")
@@ -139,16 +170,15 @@ struct OverviewView: View {
             } else {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3),
                           alignment: .leading, spacing: 14) {
-                    ForEach(titles) { title in posterLink(title) }
+                    ForEach(titles) { title in posterLink(title, watched: resumeCount(title)) }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func posterLink(_ title: OverviewSnapshot.Followed) -> some View {
+    private func posterLink(_ title: OverviewSnapshot.Followed, watched: Int) -> some View {
         let name = title.title ?? "Bangumi #\(title.id)"
-        let watched = title.watchedEpisodes ?? 0
         let progress = title.episodeCount.map { "已看 \(watched) / \($0) 集" } ?? "已看 \(watched) 集"
 
         return NavigationLink(value: title.id) {
@@ -321,7 +351,153 @@ struct OverviewView: View {
         .buttonStyle(.plain)
     }
 
-    private func statistics(_ snapshot: OverviewSnapshot) -> some View {
+    private func viewingStatistics(_ snapshot: OverviewSnapshot) -> some View {
+        let titles = snapshot.followed ?? []
+        let quarter = switch viewingScope {
+        case .currentQuarter, .allTime: currentQuarter
+        case .quarter(let quarter): quarter
+        }
+        let selection = switch viewingScope {
+        case .currentQuarter: "本季度 · \(quarter.label)"
+        case .quarter: quarter.label
+        case .allTime: "全部时间"
+        }
+
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                sectionTitle("观看统计")
+                Spacer()
+                Menu(selection) {
+                    Button("本季度 · \(currentQuarter.label)") { selectViewingScope(.currentQuarter) }
+                    ForEach(viewingYears(titles), id: \.self) { year in
+                        Menu(String(year) + " 年") {
+                            ForEach(Array((1...4).reversed()), id: \.self) { number in
+                                let option = ViewingQuarter(year: year, number: number)
+                                if option < currentQuarter {
+                                    Button("第 \(number) 季度") { selectViewingScope(.quarter(option)) }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("全部时间") { selectViewingScope(.allTime) }
+                }
+                .fixedSize()
+                .accessibilityLabel("统计时段")
+                .accessibilityValue(selection)
+            }
+
+            if viewingScope == .allTime {
+                allTimeStatistics(snapshot)
+            } else {
+                quarterlyStatistics(QuarterlyViewingReport(quarter: quarter, titles: titles, progress: quarterly.progress))
+            }
+        }
+    }
+
+    private func selectViewingScope(_ scope: ViewingScope) {
+        viewingScope = scope
+        showAllQuarterTitles = false
+    }
+
+    private func viewingYears(_ titles: [OverviewSnapshot.Followed]) -> [Int] {
+        let current = currentQuarter
+        let calendar = ViewingQuarter.calendar
+        var years: Set<Int> = [current.year]
+        for title in titles where title.hasViewingProgress {
+            if let date = title.collectionUpdatedAt { years.insert(calendar.component(.year, from: date)) }
+            for date in quarterly.progress[title.id]?.dates ?? [] {
+                years.insert(calendar.component(.year, from: date))
+            }
+        }
+        return years.filter { $0 < current.year || ($0 == current.year && current.number > 1) }.sorted(by: >)
+    }
+
+    private func quarterlyStatistics(_ report: QuarterlyViewingReport) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if quarterly.loading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取分集记录…")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } else if quarterly.incomplete {
+                HStack {
+                    Label("部分分集记录暂未读取。", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                    Button("重试") { quarterlyRetry += 1 }
+                }
+                .font(.caption)
+            }
+
+            if !quarterly.loading || !report.watched.isEmpty {
+                HStack(spacing: 0) {
+                    metric("有分集记录", value: report.watched.count, unit: "部")
+                    metricDivider
+                    metric("已标记正片", value: report.episodeCount, unit: "集")
+                    metricDivider
+                    metric("仅有收藏更新时间", value: report.collectionUpdates.count, unit: "部")
+                }
+                .padding(.vertical, 16)
+                .background(.quaternary.opacity(0.38), in: .rect(cornerRadius: 14))
+            }
+
+            if !report.watched.isEmpty {
+                quarterlyTitles("本季标记过的动画", entries: report.watched)
+            }
+            if !report.collectionUpdates.isEmpty {
+                quarterlyTitles("本季更新过收藏的动画", entries: report.collectionUpdates,
+                                detail: "评分、短评和收藏状态变更也会更新收藏日期。")
+            }
+            if max(report.watched.count, report.collectionUpdates.count) > 6 {
+                Button(showAllQuarterTitles ? "收起列表" : "显示全部作品") { showAllQuarterTitles.toggle() }
+            }
+            if report.watched.isEmpty && report.collectionUpdates.isEmpty && !quarterly.loading && !quarterly.incomplete {
+                Label("这个季度暂无带日期的观看记录。", systemImage: "calendar")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func quarterlyTitles(_ heading: String, entries: [QuarterlyViewingReport.Entry],
+                                 detail: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(heading).font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            if let detail {
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), alignment: .leading)], alignment: .leading, spacing: 8) {
+                ForEach(entries.prefix(showAllQuarterTitles ? entries.count : 6)) { entry in
+                    NavigationLink(value: entry.id) {
+                        HStack(spacing: 10) {
+                            AnimeCover(url: entry.title.cover, width: 30, height: 42, cornerRadius: 5)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entry.title.title ?? "Bangumi #\(entry.id)")
+                                    .font(.callout.weight(.medium)).lineLimit(1)
+                                HStack(spacing: 8) {
+                                    if entry.episodes > 0 { Text("标记 \(entry.episodes) 集") }
+                                    Text(entry.date.formatted(.dateTime.month().day().locale(chinese)))
+                                }
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            disclosure
+                        }
+                        .padding(6)
+                        .background(.quaternary.opacity(0.25), in: .rect(cornerRadius: 8))
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func allTimeStatistics(_ snapshot: OverviewSnapshot) -> some View {
         HStack(spacing: 0) {
             metric("看过", value: snapshot.watched, unit: "部")
             metricDivider

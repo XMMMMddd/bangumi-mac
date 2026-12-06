@@ -85,7 +85,7 @@ struct CollectionView: View {
                 .keyboardShortcut("r", modifiers: [.command])
             }
         }
-        .task(id: account.collectionRevision) { await load() }
+        .task(id: account.collectionEdits.date(for: type)) { await load() }
     }
 
     private func progress(of item: CachedCollectionRow) -> String {

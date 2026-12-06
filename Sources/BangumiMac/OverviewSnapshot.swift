@@ -16,19 +16,27 @@ struct OverviewSnapshot: Codable, Sendable {
         let status: CollectionStatus?
         let watchedEpisodes: Int?
         let episodeCount: Int?
+        let collectionUpdatedAt: Date?
+        let themeNames: Set<String>?
 
-        init(_ item: CachedCollectionRow, status: CollectionStatus) {
+        init(_ item: CachedCollectionRow, status: CollectionStatus, collectionUpdatedAt: Date? = nil,
+             previous: Followed? = nil) {
             id = item.id
-            title = item.subject?.title
-            cover = item.subject?.cover
-            airdate = item.subject?.airdate
+            title = item.subject?.title ?? previous?.title
+            cover = item.subject?.cover ?? previous?.cover
+            airdate = item.subject?.airdate ?? previous?.airdate
             self.status = status
             watchedEpisodes = max(0, item.epStatus)
-            episodeCount = item.subject?.episodeCount
+            episodeCount = item.subject?.episodeCount ?? previous?.episodeCount
+            self.collectionUpdatedAt = collectionUpdatedAt ?? previous?.collectionUpdatedAt
+            themeNames = item.subject?.tags.map { Set($0.compactMap { OverviewSnapshot.themeNames[$0.name] }) }
+                ?? previous?.themeNames ?? []
         }
 
-        var hasProgressToResume: Bool {
-            guard status == .watching, let watchedEpisodes, watchedEpisodes > 0 else { return false }
+        var hasViewingProgress: Bool { status == .watched || (watchedEpisodes ?? 0) > 0 }
+
+        func hasProgressToResume(watchedEpisodes: Int) -> Bool {
+            guard status == .watching, watchedEpisodes > 0 else { return false }
             return episodeCount.map { watchedEpisodes < $0 } ?? true
         }
     }
@@ -53,16 +61,22 @@ struct OverviewSnapshot: Codable, Sendable {
     }
 
     let checkedAt: Date
+    let editsCheckedAt: Date?
     let watched: Int
     let watchedEpisodes: Int
     let total: Int
     // Older snapshots contain counts and updates but only tracked titles marked as watching.
     let followed: [Followed]?
+    let includesCollectionDates: Bool?
     let themes: [Theme]
     let themeSampleCount: Int
     var updates: DailyUpdates?
 
     var hasCollectionStatuses: Bool { followed?.allSatisfy { $0.status != nil } == true }
+    var hasCollectionDetails: Bool {
+        includesCollectionDates == true && followed?.allSatisfy { $0.status != nil && $0.themeNames != nil } == true
+    }
+    var dataCheckedAt: Date { editsCheckedAt ?? checkedAt }
 
     var statusCounts: [CollectionStatus: Int] {
         var counts: [CollectionStatus: Int] = [:]
@@ -73,16 +87,38 @@ struct OverviewSnapshot: Codable, Sendable {
     }
 
     init(collections: [AnimeCollection], checkedAt: Date) {
+        let followed = collections.map {
+            Followed(CachedCollectionRow($0), status: $0.type, collectionUpdatedAt: $0.updatedDate)
+        }
+        self.init(followed: followed, checkedAt: checkedAt)
+    }
+
+    func applying(_ collections: [AnimeCollection], replacing ids: [Int], checkedAt: Date) -> Self {
+        let editedIDs = Set(ids)
+        let previous = followed ?? []
+        let previousRows = Dictionary(uniqueKeysWithValues: previous.filter { editedIDs.contains($0.id) }.map { ($0.id, $0) })
+        let updated = collections.map {
+            Followed(CachedCollectionRow($0), status: $0.type, collectionUpdatedAt: $0.updatedDate, previous: previousRows[$0.id])
+        }
+        let rows = (updated + previous.filter { !editedIDs.contains($0.id) }).sorted {
+            ($0.collectionUpdatedAt ?? .distantPast) > ($1.collectionUpdatedAt ?? .distantPast)
+        }
+        return Self(followed: rows, checkedAt: self.checkedAt, editsCheckedAt: checkedAt)
+    }
+
+    private init(followed: [Followed], checkedAt: Date, editsCheckedAt: Date? = nil) {
         self.checkedAt = checkedAt
-        watched = collections.count { $0.type == .watched }
-        watchedEpisodes = collections.reduce(0) { $0 + max(0, $1.epStatus) }
-        total = collections.count
-        followed = collections.map { Followed(CachedCollectionRow($0), status: $0.type) }
+        self.editsCheckedAt = editsCheckedAt
+        watched = followed.count { $0.status == .watched }
+        watchedEpisodes = followed.reduce(0) { $0 + ($1.watchedEpisodes ?? 0) }
+        total = followed.count
+        self.followed = followed
+        includesCollectionDates = true
 
         var counts: [String: Int] = [:]
         var sampled = 0
-        for item in collections where item.type == .watched || item.epStatus > 0 {
-            let recognized = Set((item.subject?.tags ?? []).compactMap { Self.themeNames[$0.name] })
+        for item in followed where item.hasViewingProgress {
+            let recognized = item.themeNames ?? []
             if !recognized.isEmpty { sampled += 1 }
             for name in recognized { counts[name, default: 0] += 1 }
         }

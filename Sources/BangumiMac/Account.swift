@@ -14,6 +14,10 @@ private actor TokenKeychain {
         var requiresAuthorization: Bool {
             status == errSecInteractionNotAllowed || status == errSecAuthFailed || status == errSecUserCanceled
         }
+
+        var canRetrySilently: Bool {
+            status == errSecInteractionNotAllowed || status == errSecNotAvailable
+        }
     }
 
     private var item: [String: Any] {
@@ -69,6 +73,10 @@ private actor TokenKeychain {
 @MainActor
 @Observable
 final class AccountSession {
+    enum LoginRecovery {
+        case notStarted, complete, retry, authorize, missing, expired
+    }
+
     private struct SavedProfile: Codable {
         let tokenDigest: Data
         let user: BangumiUser
@@ -78,59 +86,82 @@ final class AccountSession {
     private(set) var user: BangumiUser?
     private(set) var busy = false
     private(set) var error: String?
-    private(set) var needsKeychainAuthorization = false
+    private(set) var recovery = LoginRecovery.notStarted
     private(set) var generation = 0
     private(set) var collectionRevision = 0
-    private var restored = false
+    private(set) var collectionEdits = CollectionEdits()
     private var token: String?
     private let keychain = TokenKeychain()
 
     var api: BangumiAPI { BangumiAPI(token: token) }
-    var collectionEditedAt: Date {
-        guard let user else { return .distantPast }
-        return UserDefaults.standard.object(forKey: collectionEditKey(user)) as? Date ?? .distantPast
-    }
-
-    func restore(allowKeychainPrompt: Bool = false) async {
-        guard !busy, !restored || (allowKeychainPrompt && needsKeychainAuthorization) else { return }
+    func restore(allowKeychainPrompt: Bool = false, retry: Bool = false) async {
+        guard !busy, recovery == .notStarted ||
+            (allowKeychainPrompt && recovery == .authorize) ||
+            (retry && (recovery == .retry || recovery == .missing || recovery == .authorize)) else { return }
         busy = true
         error = nil
         defer { busy = false }
-        do {
-            let saved = try await keychain.read(allowPrompt: allowKeychainPrompt)
-            try Task.checkCancellation()
-            needsKeychainAuthorization = false
-            if let saved {
-                let digest = tokenDigest(saved)
-                if let data = UserDefaults.standard.data(forKey: Self.savedProfileKey),
-                   let profile = try? JSONDecoder().decode(SavedProfile.self, from: data),
-                   profile.tokenDigest == digest, user == nil {
-                    activate(profile.user, token: saved)
-                }
-                let profile = try await BangumiAPI(token: saved).user()
-                if user?.username == profile.username, token == saved {
-                    user = profile
-                    error = nil
-                } else {
-                    activate(profile, token: saved)
-                }
-                saveProfile(profile, digest: digest)
+        let cached = savedProfile
+        let delays: [Duration] = allowKeychainPrompt || retry ? [.zero] :
+            [.zero, .seconds(2), .seconds(5), .seconds(10)]
+        for (index, delay) in delays.enumerated() {
+            let canRetry = index < delays.count - 1
+            do {
+                if delay > .zero { try await Task.sleep(for: delay) }
+                if try await restoreSavedProfile(cached, allowKeychainPrompt: allowKeychainPrompt) { return }
+                if !canRetry { recovery = .missing }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if finishRecovery(after: error, canRetry: canRetry) { return }
             }
-            restored = true
-        } catch {
-            if Task.isCancelled { return }
-            if let failure = error as? TokenKeychain.Failure, failure.requiresAuthorization {
-                needsKeychainAuthorization = true
-                restored = true
-                return
-            }
-            if case BangumiAPI.Failure.http(401) = error {
-                UserDefaults.standard.removeObject(forKey: Self.savedProfileKey)
-                if user != nil { activate(nil, token: nil) }
-            }
-            restored = true
-            self.error = error.localizedDescription
         }
+    }
+
+    private func restoreSavedProfile(_ cached: SavedProfile?, allowKeychainPrompt: Bool) async throws -> Bool {
+        let saved = try await keychain.read(allowPrompt: allowKeychainPrompt)
+        try Task.checkCancellation()
+        guard let saved else {
+            // A remembered account may start before its login keychain is ready.
+            if cached != nil { return false }
+            recovery = .complete
+            return true
+        }
+
+        let digest = tokenDigest(saved)
+        if let cached, cached.tokenDigest == digest, user == nil {
+            activate(cached.user, token: saved)
+        }
+        let profile = try await BangumiAPI(token: saved).user()
+        try Task.checkCancellation()
+        if user?.username == profile.username, token == saved {
+            user = profile
+        } else {
+            activate(profile, token: saved)
+        }
+        saveProfile(profile, digest: digest)
+        recovery = .complete
+        return true
+    }
+
+    private func finishRecovery(after error: Error, canRetry: Bool) -> Bool {
+        if let failure = error as? TokenKeychain.Failure {
+            if canRetry && failure.canRetrySilently { return false }
+            if failure.requiresAuthorization {
+                recovery = .authorize
+                return true
+            }
+        } else if case BangumiAPI.Failure.http(401) = error {
+            UserDefaults.standard.removeObject(forKey: Self.savedProfileKey)
+            if user != nil { activate(nil, token: nil) }
+            recovery = .expired
+            self.error = "Bangumi 拒绝了已保存的令牌。若令牌已过期或撤销，请创建新令牌。"
+            return true
+        } else if canRetry && user == nil {
+            return false
+        }
+        recovery = .retry
+        self.error = error.localizedDescription
+        return true
     }
 
     func connect(_ token: String) async -> Bool {
@@ -144,6 +175,7 @@ final class AccountSession {
             try await keychain.save(token)
             saveProfile(profile, digest: tokenDigest(token))
             activate(profile, token: token)
+            recovery = .complete
             return true
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
@@ -160,20 +192,43 @@ final class AccountSession {
             try await keychain.remove()
             UserDefaults.standard.removeObject(forKey: Self.savedProfileKey)
             activate(nil, token: nil)
+            recovery = .complete
         } catch {
             self.error = error.localizedDescription
         }
     }
 
-    func collectionChanged(in generation: Int) {
-        guard self.generation == generation, let user else { return }
-        UserDefaults.standard.set(Date.now, forKey: collectionEditKey(user))
+    func collectionChanged(subjectID: Int, categories: Set<CollectionStatus>, progress: EpisodeProgressUpdate? = nil,
+                           in generation: Int) {
+        guard self.generation == generation, user != nil else { return }
+        if let progress { collectionEdits.record(progress, forSubject: subjectID, at: .now) }
+        collectionsChanged([subjectID: categories], in: generation)
+    }
+
+    func collectionsChanged(_ edits: [Int: Set<CollectionStatus>], in generation: Int) {
+        guard !edits.isEmpty, self.generation == generation, let user else { return }
+        collectionEdits.record(edits, at: .now)
+        if let data = try? JSONEncoder().encode(collectionEdits) {
+            UserDefaults.standard.set(data, forKey: collectionEditsKey(user))
+        }
         collectionRevision += 1
     }
 
-    private func collectionEditKey(_ user: BangumiUser) -> String { "collection.lastEdit.\(user.username)" }
+    private func collectionEditsKey(_ user: BangumiUser) -> String { "collection.edits.\(user.username)" }
+
+    private func savedCollectionEdits(for user: BangumiUser) -> CollectionEdits {
+        if let data = UserDefaults.standard.data(forKey: collectionEditsKey(user)),
+           let saved = try? JSONDecoder().decode(CollectionEdits.self, from: data) { return saved }
+        let legacy = UserDefaults.standard.object(forKey: "collection.lastEdit.\(user.username)") as? Date
+        return CollectionEdits(unscopedEdit: legacy ?? .distantPast)
+    }
 
     private func tokenDigest(_ token: String) -> Data { Data(SHA256.hash(data: Data(token.utf8))) }
+
+    private var savedProfile: SavedProfile? {
+        UserDefaults.standard.data(forKey: Self.savedProfileKey)
+            .flatMap { try? JSONDecoder().decode(SavedProfile.self, from: $0) }
+    }
 
     private func saveProfile(_ user: BangumiUser, digest: Data) {
         let profile = SavedProfile(tokenDigest: digest, user: user)
@@ -185,8 +240,8 @@ final class AccountSession {
     private func activate(_ user: BangumiUser?, token: String?) {
         self.user = user
         self.token = token
+        collectionEdits = user.map(savedCollectionEdits(for:)) ?? CollectionEdits()
         error = nil
-        needsKeychainAuthorization = false
         generation += 1
     }
 }
@@ -198,6 +253,7 @@ struct AccountSettings: View {
     @AppStorage(WatchSync.autoAddKey) private var autoAdd = WatchSync.defaultAutoAdd
     @AppStorage(MenuBarPanel.enabledKey) private var menuBarEnabled = true
     @State private var token = ""
+    @State private var replacingToken = false
     @State private var registeringChrome = false
     @State private var chromeRegistrationMessage: String?
     @State private var loginItemStatus = SMAppService.Status.notRegistered
@@ -225,22 +281,39 @@ struct AccountSettings: View {
                     LabeledContent("当前账号", value: "\(user.nickname) (@\(user.username))")
                     Button("退出登录", role: .destructive) { Task { await account.disconnect() } }
                         .disabled(account.busy)
-                } else {
-                    if account.needsKeychainAuthorization {
+                }
+                switch account.recovery {
+                case .authorize:
+                    if account.user == nil {
                         Button("授权读取已保存的令牌") {
                             Task { await account.restore(allowKeychainPrompt: true) }
                         }
                         .disabled(account.busy)
-                        Text("macOS 需要授权才能恢复 Bangumi 登录。若出现「始终允许」，可用它记住当前版本。")
+                        Text("令牌已保存在系统钥匙串。授权时选择「始终允许」，此版本就能自动读取。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                case .retry, .missing:
+                    Button("重试恢复登录") { Task { await account.restore(retry: true) } }
+                        .disabled(account.busy)
+                    if account.recovery == .missing {
+                        Text("系统暂时找不到已保存的令牌。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                case .notStarted, .complete, .expired:
+                    EmptyView()
+                }
+                if account.user == nil && (account.recovery == .complete || account.recovery == .expired || replacingToken) {
                     SecureField("访问令牌", text: $token)
                         .onSubmit(connect)
                     Link("在 Bangumi 创建访问令牌", destination: URL(string: "https://next.bgm.tv/demo/access-token/create")!)
                     Button("连接账号", action: connect)
                         .buttonStyle(.borderedProminent)
                         .disabled(account.busy || trimmedToken.isEmpty)
+                } else if account.user == nil && !account.busy && account.recovery != .notStarted {
+                    Button("手动输入令牌") { replacingToken = true }
+                        .buttonStyle(.link)
                 }
                 if account.busy { ProgressView().controlSize(.small) }
                 if let error = account.error {
@@ -280,7 +353,12 @@ struct AccountSettings: View {
     private func connect() {
         let value = trimmedToken
         guard !value.isEmpty, !account.busy else { return }
-        Task { if await account.connect(value) { token = "" } }
+        Task {
+            if await account.connect(value) {
+                token = ""
+                replacingToken = false
+            }
+        }
     }
 
     private func updateLoginItem(_ enabled: Bool) {

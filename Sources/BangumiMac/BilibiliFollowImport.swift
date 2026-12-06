@@ -21,6 +21,18 @@ final class BilibiliFollowImport {
         var url: URL { URL(string: "https://bgm.tv/subject/\(id)")! }
     }
 
+    private static let mappedTargets = Result {
+        guard let file = Bundle.main.url(forResource: "BilibiliBangumiMap", withExtension: "json") else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        return try JSONDecoder().decode([String: [Target]].self, from: Data(contentsOf: file))
+    }
+
+    static func mappedTarget(mediaID: Int) -> Target? {
+        guard let matches = (try? mappedTargets.get())?[String(mediaID)], matches.count == 1 else { return nil }
+        return matches.first
+    }
+
     struct Row: Identifiable {
         let source: BilibiliFollowSnapshot.Item
         var target: Target?
@@ -88,7 +100,7 @@ final class BilibiliFollowImport {
             guard let latest, let user = account.user else { return }
             let expectedGeneration = account.generation
             let api = account.api
-            let map = try mapping()
+            let map = try Self.mappedTargets.get()
             progress = "正在核对 Bangumi 收藏…"
             var collections: [Int: CollectionStatus] = [:]
             var offset = 0
@@ -132,11 +144,11 @@ final class BilibiliFollowImport {
         error = nil
         let expectedGeneration = account.generation
         let api = account.api
-        var updated = false
+        var updated: [Int: Set<CollectionStatus>] = [:]
         defer {
             busy = false
             progress = nil
-            if updated { account.collectionChanged(in: expectedGeneration) }
+            account.collectionsChanged(updated, in: expectedGeneration)
         }
         for (index, row) in additions.enumerated() {
             guard let target = row.target, account.generation == expectedGeneration, !Task.isCancelled else { return }
@@ -151,19 +163,12 @@ final class BilibiliFollowImport {
                 try await api.save(CollectionEdit(type: row.status, private: true), subjectID: target.id, creating: true)
                 guard account.generation == expectedGeneration else { return }
                 imported.insert(target.id)
-                updated = true
+                updated[target.id] = [row.status]
             } catch {
                 self.error = "导入「\(row.source.title)」时暂停。\(error.localizedDescription) 可以从剩余条目重试。"
                 return
             }
         }
-    }
-
-    private func mapping() throws -> [String: [Target]] {
-        guard let file = Bundle.main.url(forResource: "BilibiliBangumiMap", withExtension: "json") else {
-            throw CocoaError(.fileNoSuchFile)
-        }
-        return try JSONDecoder().decode([String: [Target]].self, from: Data(contentsOf: file))
     }
 
     private func matchKey(_ seasonID: Int) -> String { "followImport.bilibili.\(seasonID)" }

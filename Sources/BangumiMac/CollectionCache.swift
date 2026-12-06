@@ -45,6 +45,7 @@ actor CollectionCache {
 
     private let directory: URL
     private var snapshots: [Key: CollectionSnapshot] = [:]
+    private var episodeProgressByUser: [String: [Int: DatedEpisodeProgress]] = [:]
 
     init(directory: URL) { self.directory = directory }
 
@@ -78,12 +79,28 @@ actor CollectionCache {
 
     func storeOverview(_ snapshot: OverviewSnapshot, for username: String) {
         if let stored = overview(for: username) {
-            guard snapshot.checkedAt >= stored.checkedAt else { return }
-            if snapshot.checkedAt == stored.checkedAt,
+            guard snapshot.dataCheckedAt >= stored.dataCheckedAt else { return }
+            if snapshot.dataCheckedAt == stored.dataCheckedAt,
                let lastUpdates = stored.updates,
                (snapshot.updates?.checkedAt ?? .distantPast) < lastUpdates.checkedAt { return }
         }
         write(snapshot, to: file(for: username, name: "overview"))
+    }
+
+    func episodeProgress(for username: String) -> [Int: DatedEpisodeProgress] {
+        if let progress = episodeProgressByUser[username] { return progress }
+        let url = file(for: username, name: "dated-episodes")
+        let progress = (try? Data(contentsOf: url))
+            .flatMap { try? JSONDecoder().decode([Int: DatedEpisodeProgress].self, from: $0) } ?? [:]
+        episodeProgressByUser[username] = progress
+        return progress
+    }
+
+    func storeEpisodeProgress(_ changes: [Int: DatedEpisodeProgress], for username: String) {
+        var progress = episodeProgress(for: username)
+        progress.merge(changes) { old, new in old.checkedAt > new.checkedAt ? old : new }
+        episodeProgressByUser[username] = progress
+        write(progress, to: file(for: username, name: "dated-episodes"))
     }
 
     private func file(for username: String, name: String) -> URL {
@@ -118,7 +135,7 @@ final class CollectionResults {
         guard !Task.isCancelled, let user = account.user else { return }
         let key = CollectionCache.Key(username: user.username, type: type)
         let generation = account.generation
-        let revision = account.collectionRevision
+        let editedAt = account.collectionEdits.date(for: type)
         let request = UUID()
         if self.key != key {
             self.key = key
@@ -131,7 +148,8 @@ final class CollectionResults {
         defer { if requestID == request { loading = false } }
 
         func isCurrent() -> Bool {
-            requestID == request && account.generation == generation && account.collectionRevision == revision && !Task.isCancelled
+            requestID == request && account.generation == generation &&
+                account.collectionEdits.date(for: type) == editedAt && !Task.isCancelled
         }
 
         let cache = CollectionCache.shared
@@ -141,7 +159,7 @@ final class CollectionResults {
         let api = account.api
 
         do {
-            if mode == .refresh || snapshot?.isFresh(after: account.collectionEditedAt) != true {
+            if mode == .refresh || snapshot?.isFresh(after: editedAt) != true {
                 let count = snapshot?.items.count ?? 0
                 var updated = CollectionSnapshot(refreshedAt: .now)
                 while let offset = updated.nextOffset {
