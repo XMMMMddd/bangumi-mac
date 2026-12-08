@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct OverviewView: View {
@@ -21,17 +22,21 @@ struct OverviewView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var model = OverviewModel()
     @State private var quarterly = QuarterlyViewingModel()
-    @State private var days = OverviewDate.nextSevenDays()
+    @State private var todayDate = Calendar.current.startOfDay(for: .now)
+    @State private var days = OverviewDate.scheduleDays()
     @State private var selectedDay: String?
+    @State private var scheduleLeadingDay = 7.0
+    @State private var scheduleScrollRequest: ScheduleScrollRequest?
     @State private var viewingScope = ViewingScope.currentQuarter
     @State private var showAllQuarterTitles = false
     @State private var quarterlyRetry = 0
     @State private var activation = 0
     let openCollection: (CollectionStatus) -> Void
 
-    private var today: String { days.first?.id ?? OverviewDate.day() }
+    private var today: String { OverviewDate.day(todayDate) }
+    private var todayIndex: Int { days.firstIndex { $0.id == today } ?? 7 }
     private var visibleDay: String { selectedDay ?? today }
-    private var currentQuarter: ViewingQuarter { ViewingQuarter(days.first?.date ?? .now) }
+    private var currentQuarter: ViewingQuarter { ViewingQuarter(todayDate) }
 
     var body: some View {
         Group {
@@ -82,14 +87,17 @@ struct OverviewView: View {
     }
 
     private func updateDates() {
-        days = OverviewDate.nextSevenDays()
+        let now = Calendar.current.startOfDay(for: .now)
+        todayDate = now
+        days = OverviewDate.scheduleDays(from: now)
         if let selectedDay, !days.contains(where: { $0.id == selectedDay }) {
             self.selectedDay = nil
         }
+        scheduleLeadingDay = Double(todayIndex)
     }
 
     private func refresh(force: Bool = false) async {
-        await model.refresh(account: account, days: days.map(\.id), force: force)
+        await model.refresh(account: account, today: today, days: days.map(\.id), force: force)
     }
 
     private func dashboard(_ snapshot: OverviewSnapshot) -> some View {
@@ -133,8 +141,20 @@ struct OverviewView: View {
     }
 
     private func resumeTitles(_ snapshot: OverviewSnapshot) -> [OverviewSnapshot.Followed] {
-        let source = snapshot.hasCollectionStatuses ? (snapshot.followed ?? []) : model.cachedWatching
-        return Array(source.lazy.filter { $0.hasProgressToResume(watchedEpisodes: resumeCount($0)) }.prefix(3))
+        let edits = account.collectionEdits
+        let source: [OverviewSnapshot.Followed]
+        let readAt: Date
+        if snapshot.hasCollectionStatuses {
+            source = snapshot.followed ?? []
+            readAt = snapshot.dataCheckedAt
+        } else {
+            source = (model.cachedWatching?.items ?? []).map { .init($0, status: .watching) }
+            readAt = model.cachedWatching?.refreshedAt ?? snapshot.dataCheckedAt
+        }
+        return Array(source.lazy.filter { title in
+            let status = edits.confirmedStatus(forSubject: title.id, readAt: readAt) ?? title.status
+            return title.hasProgressToResume(watchedEpisodes: resumeCount(title), status: status)
+        }.prefix(3))
     }
 
     private func resumeCount(_ title: OverviewSnapshot.Followed) -> Int {
@@ -226,11 +246,53 @@ struct OverviewView: View {
         let updates = snapshot.updates
         let titles = updates?.titles(on: visibleDay)
         let date = days.first { $0.id == visibleDay }?.date
+        let maxLeadingDay = max(0, days.count - 7)
+        let canScrollLeft = scheduleLeadingDay > 0.1
+        let canScrollRight = scheduleLeadingDay < Double(maxLeadingDay) - 0.1
+        let isDefaultView = visibleDay == today && abs(scheduleLeadingDay - Double(todayIndex)) < 0.25
 
         return VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .firstTextBaseline) {
-                sectionTitle("未来七天放送")
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                sectionTitle("放送日程")
                 Spacer(minLength: 4)
+                if !isDefaultView {
+                    Button("今天") {
+                        selectedDay = nil
+                        scrollSchedule(to: todayIndex)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                }
+                HStack(spacing: 2) {
+                    Button {
+                        let target = max(0, Int(floor((scheduleLeadingDay - 0.25) / 7.0)) * 7)
+                        scrollSchedule(to: target)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 20, height: 20)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(canScrollLeft ? Color.primary : Color.secondary.opacity(0.35))
+                    .disabled(!canScrollLeft)
+                    .accessibilityLabel("上一周")
+
+                    Button {
+                        let target = min(maxLeadingDay, Int(ceil((scheduleLeadingDay + 0.25) / 7.0)) * 7)
+                        scrollSchedule(to: target)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 20, height: 20)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(canScrollRight ? Color.primary : Color.secondary.opacity(0.35))
+                    .disabled(!canScrollRight)
+                    .accessibilityLabel("下一周")
+                }
                 if let date {
                     Text(date.formatted(.dateTime.month().day().locale(chinese)))
                         .font(.caption.monospacedDigit())
@@ -238,11 +300,46 @@ struct OverviewView: View {
                 }
             }
 
-            HStack(spacing: 2) {
-                ForEach(days) { day in
-                    dateButton(day, count: updates?.titles(on: day.id)?.count)
+            GeometryReader { geometry in
+                let spacing: CGFloat = 2
+                let viewportWidth = max(geometry.size.width, 0)
+                let dayWidth = max(36, (viewportWidth - spacing * 6) / 7)
+                let dayStride = dayWidth + spacing
+                let contentWidth = CGFloat(days.count) * dayWidth + CGFloat(max(0, days.count - 1)) * spacing
+                let contentKey = ScheduleStripContentKey(
+                    dayIDs: days.map(\.id),
+                    visibleDay: visibleDay,
+                    today: today,
+                    updatesCheckedAt: updates?.checkedAt,
+                    incomplete: updates?.incomplete,
+                    counts: days.map { updates?.titles(on: $0.id)?.count },
+                    viewportWidth: viewportWidth
+                )
+
+                HorizontalScheduleStrip(
+                    contentWidth: contentWidth,
+                    viewportWidth: viewportWidth,
+                    dayStride: dayStride,
+                    todayIndex: todayIndex,
+                    today: today,
+                    contentKey: contentKey,
+                    scrollRequest: scheduleScrollRequest,
+                    onLeadingDayChange: { leading in
+                        if abs(scheduleLeadingDay - leading) > 0.02 {
+                            scheduleLeadingDay = leading
+                        }
+                    }
+                ) {
+                    HStack(spacing: spacing) {
+                        ForEach(days) { day in
+                            dateButton(day, count: updates?.titles(on: day.id)?.count)
+                                .frame(width: dayWidth, height: 64)
+                        }
+                    }
+                    .frame(width: contentWidth, height: 64, alignment: .leading)
                 }
             }
+            .frame(height: 64)
 
             Divider()
 
@@ -264,7 +361,7 @@ struct OverviewView: View {
                 scheduleStatus(titles: titles, hasFollows: snapshot.total > 0, incomplete: updates?.incomplete == true)
                     .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
                 if visibleDay == today,
-                   let nextDay = days.dropFirst().first(where: { updates?.titles(on: $0.id)?.isEmpty == false }),
+                   let nextDay = days.first(where: { $0.id > today && updates?.titles(on: $0.id)?.isEmpty == false }),
                    let nextShow = updates?.titles(on: nextDay.id)?.first {
                     Divider()
                     Text("最近排期  ·  \(nextDay.date.formatted(.dateTime.month().day().locale(chinese)))")
@@ -276,6 +373,10 @@ struct OverviewView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background(.quaternary.opacity(0.42), in: .rect(cornerRadius: 14))
+    }
+
+    private func scrollSchedule(to dayIndex: Int, animated: Bool = true) {
+        scheduleScrollRequest = ScheduleScrollRequest(id: UUID(), dayIndex: dayIndex, animated: animated)
     }
 
     @ViewBuilder
@@ -326,6 +427,7 @@ struct OverviewView: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .help(day.date.formatted(.dateTime.month().day().weekday(.wide).locale(chinese)))
         .accessibilityLabel(day.date.formatted(.dateTime.month().day().weekday(.wide).locale(chinese)))
         .accessibilityValue(count.map { "\($0) 部有排期" } ?? "排期待核对")
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -613,5 +715,205 @@ private struct TrailingIconLabelStyle: LabelStyle {
             configuration.title
             configuration.icon.font(.caption2.weight(.semibold))
         }
+    }
+}
+
+private struct ScheduleScrollRequest: Equatable {
+    let id: UUID
+    let dayIndex: Int
+    let animated: Bool
+}
+
+private struct ScheduleStripContentKey: Equatable {
+    let dayIDs: [String]
+    let visibleDay: String
+    let today: String
+    let updatesCheckedAt: Date?
+    let incomplete: Bool?
+    let counts: [Int?]
+    let viewportWidth: CGFloat
+}
+
+private struct HorizontalScheduleStrip<Content: View>: NSViewRepresentable {
+    let contentWidth: CGFloat
+    let viewportWidth: CGFloat
+    let dayStride: CGFloat
+    let todayIndex: Int
+    let today: String
+    let contentKey: ScheduleStripContentKey
+    let scrollRequest: ScheduleScrollRequest?
+    let onLeadingDayChange: (Double) -> Void
+    @ViewBuilder let content: () -> Content
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onLeadingDayChange: onLeadingDayChange)
+    }
+
+    func makeNSView(context: Context) -> HorizontalWheelScrollView {
+        let scrollView = HorizontalWheelScrollView()
+        scrollView.drawsBackground = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
+        scrollView.horizontalScrollElasticity = .allowed
+        scrollView.verticalScrollElasticity = .none
+
+        let hostingView = NSHostingView(rootView: content())
+        hostingView.sizingOptions = []
+        hostingView.frame = CGRect(x: 0, y: 0, width: contentWidth, height: 64)
+        scrollView.documentView = hostingView
+
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            context.coordinator,
+            selector: #selector(Coordinator.boundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+        context.coordinator.hostingView = hostingView
+        context.coordinator.lastToday = today
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: HorizontalWheelScrollView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onLeadingDayChange = onLeadingDayChange
+
+        guard let hostingView = coordinator.hostingView else { return }
+        coordinator.suppressNotifications = true
+        defer { coordinator.suppressNotifications = false }
+
+        let previousStride = coordinator.lastDayStride
+        let previousWidth = coordinator.lastViewportWidth
+        let previousLeading = previousStride > 0 ? scrollView.contentView.bounds.origin.x / previousStride : Double(todayIndex)
+
+        if coordinator.lastContentKey != contentKey {
+            hostingView.rootView = content()
+            hostingView.frame = CGRect(x: 0, y: 0, width: contentWidth, height: 64)
+            coordinator.lastContentKey = contentKey
+        }
+
+        coordinator.lastViewportWidth = viewportWidth
+        coordinator.lastDayStride = dayStride
+
+        let maxX = max(0, contentWidth - viewportWidth)
+
+        if !coordinator.didSetInitialOffset {
+            if viewportWidth > 0 {
+                let initialX = min(max(0, CGFloat(todayIndex) * dayStride), maxX)
+                scrollView.contentView.scroll(to: NSPoint(x: initialX, y: 0))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                coordinator.didSetInitialOffset = true
+            }
+        } else if coordinator.lastToday != today {
+            coordinator.lastToday = today
+            let targetX = min(max(0, CGFloat(todayIndex) * dayStride), maxX)
+            scrollView.contentView.scroll(to: NSPoint(x: targetX, y: 0))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            let leading = dayStride > 0 ? Double(targetX / dayStride) : Double(todayIndex)
+            Task { @MainActor in onLeadingDayChange(leading) }
+        } else if previousWidth != viewportWidth, previousWidth > 0, viewportWidth > 0 {
+            let preservedX = min(max(0, CGFloat(previousLeading) * dayStride), maxX)
+            scrollView.contentView.scroll(to: NSPoint(x: preservedX, y: 0))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+
+        if let request = scrollRequest, request.id != coordinator.lastScrollRequestID, viewportWidth > 0 {
+            coordinator.lastScrollRequestID = request.id
+            let targetX = min(max(0, CGFloat(request.dayIndex) * dayStride), maxX)
+            let finalLeading = dayStride > 0 ? Double(targetX / dayStride) : Double(request.dayIndex)
+            if request.animated {
+                NSAnimationContext.runAnimationGroup { animationContext in
+                    animationContext.duration = 0.22
+                    animationContext.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: targetX, y: 0))
+                } completionHandler: {
+                    Task { @MainActor in
+                        scrollView.reflectScrolledClipView(scrollView.contentView)
+                        coordinator.onLeadingDayChange(finalLeading)
+                    }
+                }
+            } else {
+                scrollView.contentView.scroll(to: NSPoint(x: targetX, y: 0))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                Task { @MainActor in coordinator.onLeadingDayChange(finalLeading) }
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: HorizontalWheelScrollView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? viewportWidth, height: 64)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var hostingView: NSHostingView<Content>?
+        var didSetInitialOffset = false
+        var lastContentKey: ScheduleStripContentKey?
+        var lastToday: String?
+        var lastScrollRequestID: UUID?
+        var lastViewportWidth: CGFloat = 0
+        var lastDayStride: CGFloat = 0
+        var suppressNotifications = false
+        var onLeadingDayChange: (Double) -> Void
+
+        init(onLeadingDayChange: @escaping (Double) -> Void) {
+            self.onLeadingDayChange = onLeadingDayChange
+        }
+
+        @objc func boundsDidChange(_ notification: Notification) {
+            guard !suppressNotifications, lastDayStride > 0,
+                  let clipView = notification.object as? NSClipView else { return }
+            let leading = max(0, Double(clipView.bounds.origin.x / lastDayStride))
+            let callback = onLeadingDayChange
+            Task { @MainActor in
+                callback(leading)
+            }
+        }
+    }
+}
+
+private final class HorizontalWheelScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        let absX = abs(event.scrollingDeltaX)
+        let absY = abs(event.scrollingDeltaY)
+
+        if event.modifierFlags.contains(.shift), absY > absX {
+            if let horizontal = Self.horizontalScrollEvent(from: event) {
+                super.scrollWheel(with: horizontal)
+                return
+            }
+            let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 12
+            let maxX = max(0, (documentView?.bounds.width ?? 0) - contentView.bounds.width)
+            let nextX = min(max(0, contentView.bounds.origin.x - delta), maxX)
+            contentView.scroll(to: NSPoint(x: nextX, y: 0))
+            reflectScrolledClipView(contentView)
+            return
+        }
+
+        if absX > absY, absX > 0 {
+            super.scrollWheel(with: event)
+            return
+        }
+
+        if absY >= absX, absY > 0, !event.modifierFlags.contains(.shift) {
+            nextResponder?.scrollWheel(with: event)
+            return
+        }
+
+        super.scrollWheel(with: event)
+    }
+
+    private static func horizontalScrollEvent(from event: NSEvent) -> NSEvent? {
+        guard let cg = event.cgEvent?.copy() else { return nil }
+        let delta = cg.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+        let point = cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        let fixed = cg.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        cg.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0)
+        cg.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: 0)
+        cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
+        cg.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: delta)
+        cg.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: point)
+        cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: fixed)
+        return NSEvent(cgEvent: cg)
     }
 }

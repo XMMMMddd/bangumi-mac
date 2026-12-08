@@ -13,8 +13,7 @@ struct AnimeDetailView: View {
     @State private var collectionLoading = false
     @State private var progressReady = false
     @State private var collectionRequest = UUID()
-    @State private var writing = false
-    @State private var completing = false
+    @State private var collectionReadAt = Date.distantPast
     @State private var editingReview = false
     @State private var readingComments = false
     @State private var subjectWebsite: SubjectWebsite?
@@ -163,12 +162,12 @@ struct AnimeDetailView: View {
                         Button {
                             Task { await changeStatus(to: type) }
                         } label: {
-                            Label(type.title, systemImage: collection?.type == type ? "checkmark" : type.icon)
+                            Label(type.title, systemImage: collectionStatus == type ? "checkmark" : type.icon)
                         }
-                        .disabled(collection?.type == type)
+                        .disabled(collectionStatus == type)
                     }
                 } label: {
-                    Label(collection?.type.title ?? "加入收藏", systemImage: collection?.type.icon ?? "plus")
+                    Label(collectionStatus?.title ?? "加入收藏", systemImage: collectionStatus?.icon ?? "plus")
                 }
                 .fixedSize()
                 if collection != nil {
@@ -182,18 +181,19 @@ struct AnimeDetailView: View {
 
     @ViewBuilder
     private var episodeList: some View {
+        let statuses = displayedEpisodeTypes
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("分集").font(.headline)
                 Spacer()
                 if progressReady && !episodes.isEmpty {
-                    Text("已看 \(episodes.count { episodeTypes[$0.id] == 2 }) / \(episodes.count) 集")
+                    Text("已看 \(episodes.count { statuses[$0.id] == 2 }) / \(episodes.count) 集")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 if account.user != nil && !episodes.isEmpty && episodeError == nil {
-                    let plan = completionPlan
+                    let plan = EpisodeCompletion(episodes: episodes, statuses: statuses)
                     Button {
-                        Task { await completeEpisodes() }
+                        completeEpisodes()
                     } label: {
                         Label(completing ? "正在标记…" : "全部看完", systemImage: "checkmark.circle")
                     }
@@ -212,7 +212,7 @@ struct AnimeDetailView: View {
             } else if !episodes.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(episodes) { episode in
-                        episodeRow(episode)
+                        episodeRow(episode, watched: statuses[episode.id] == 2)
                         if episode.id != episodes.last?.id { Divider() }
                     }
                 }
@@ -226,21 +226,33 @@ struct AnimeDetailView: View {
         }
     }
 
-    private var completionPlan: EpisodeCompletion {
-        EpisodeCompletion(episodes: episodes, statuses: episodeTypes)
+    private var collectionStatus: CollectionStatus? {
+        account.collectionEdits.confirmedStatus(forSubject: subjectID, readAt: collectionReadAt) ?? collection?.type
+    }
+
+    private var displayedEpisodeTypes: [Int: Int] {
+        let confirmed = account.collectionEdits.recentProgress(forSubject: subjectID)?.update.changes ?? [:]
+        return episodeTypes.merging(confirmed.mapValues { $0 ? 2 : 0 }) { _, new in new }
+    }
+
+    private var writing: Bool {
+        account.collectionWrites[subjectID] != nil
+    }
+
+    private var completing: Bool {
+        account.collectionWrites[subjectID] == .completing
     }
 
     private func canComplete(_ plan: EpisodeCompletion) -> Bool {
-        !loading && episodeError == nil && canEditCollection && (collection == nil || progressReady) &&
-            (!plan.episodeIDs.isEmpty || (plan.finishesSubject && collection?.type != .watched))
+        !loading && episodeError == nil && canEditCollection && (collectionStatus == nil || progressReady) &&
+            (!plan.episodeIDs.isEmpty || (plan.finishesSubject && collectionStatus != .watched))
     }
 
     private var canEditCollection: Bool {
         account.user != nil && collectionReady && !collectionLoading && !writing
     }
 
-    private func episodeRow(_ episode: Episode) -> some View {
-        let watched = episodeTypes[episode.id] == 2
+    private func episodeRow(_ episode: Episode, watched: Bool) -> some View {
         let number = episode.sort.formatted(.number.grouping(.never))
         return HStack(spacing: 12) {
             if progressReady {
@@ -306,6 +318,7 @@ struct AnimeDetailView: View {
         let api = account.api
         let generation = account.generation
         let editedAt = account.collectionEdits.date(forSubject: subjectID)
+        let readAt = Date.now
         let request = UUID()
         collectionRequest = request
         collectionLoading = true
@@ -322,9 +335,10 @@ struct AnimeDetailView: View {
             let item = try await api.collection(for: user, subjectID: subjectID)
             guard isCurrent() else { return }
             collection = item
+            collectionReadAt = readAt
             didReadCollection = true
             collectionReady = true
-            if item == nil {
+            if collectionStatus == nil {
                 episodeTypes = [:]
                 progressReady = false
             } else {
@@ -342,32 +356,33 @@ struct AnimeDetailView: View {
     }
 
     private func changeStatus(to type: CollectionStatus) async {
-        let previous = collection?.type
-        guard canEditCollection, previous != type else { return }
-        writing = true
-        writeError = nil
-        defer { writing = false }
+        let previous = collectionStatus
         let generation = account.generation
+        guard canEditCollection, previous != type,
+              account.beginCollectionWrite(for: subjectID, in: generation) else { return }
+        defer { account.endCollectionWrite(for: subjectID, in: generation) }
+        writeError = nil
         do {
             try await account.api.save(CollectionEdit(type: type), subjectID: subjectID, creating: previous == nil)
-            account.collectionChanged(subjectID: subjectID, categories: Set([previous, type].compactMap { $0 }), in: generation)
+            account.collectionChanged(subjectID: subjectID, categories: Set([previous, type].compactMap { $0 }),
+                                      status: type, in: generation)
         } catch {
             writeError = error.localizedDescription
         }
     }
 
     private func changeEpisode(_ episode: Episode, watched: Bool) async {
-        guard canEditCollection, progressReady, let status = collection?.type else { return }
-        writing = true
+        let generation = account.generation
+        guard canEditCollection, progressReady, let status = collectionStatus,
+              account.beginCollectionWrite(for: subjectID, in: generation) else { return }
+        defer { account.endCollectionWrite(for: subjectID, in: generation) }
         writeError = nil
         completionMessage = nil
         completionError = nil
-        defer { writing = false }
-        let generation = account.generation
         do {
             try await account.api.setEpisodeWatched(watched, episodeID: episode.id)
             guard account.generation == generation else { return }
-            let progress = episodeProgressUpdate([episode.id: watched])
+            let progress = EpisodeProgressUpdate(watchedIDs: watchedEpisodeIDs, changes: [episode.id: watched])
             account.collectionChanged(subjectID: subjectID, categories: [status], progress: progress, in: generation)
             episodeTypes[episode.id] = watched ? 2 : 0
         } catch {
@@ -375,45 +390,36 @@ struct AnimeDetailView: View {
         }
     }
 
-    private func completeEpisodes() async {
-        let plan = completionPlan
-        guard let user = account.user, canComplete(plan) else { return }
-        writing = true
-        completing = true
+    private func completeEpisodes() {
+        let plan = EpisodeCompletion(episodes: episodes, statuses: displayedEpisodeTypes)
+        guard canComplete(plan) else { return }
         completionMessage = nil
         completionError = nil
-        defer { writing = false; completing = false }
-        let generation = account.generation
-        do {
-            try await account.api.completeEpisodes(plan.episodeIDs, subjectID: subjectID, user: user,
-                                                   finish: plan.finishesSubject) {
-                account.generation == generation && !Task.isCancelled
-            } onChange: { categories, completed in
-                let changes = Dictionary(uniqueKeysWithValues: completed.map { ($0, true) })
-                let progress = completed.isEmpty ? nil : episodeProgressUpdate(changes)
-                account.collectionChanged(subjectID: subjectID, categories: categories, progress: progress, in: generation)
+        account.completeEpisodes(plan, subjectID: subjectID, watchedIDs: watchedEpisodeIDs) { result in
+            switch result {
+            case .success:
+                for id in plan.episodeIDs { episodeTypes[id] = 2 }
+                completionMessage = plan.finishesSubject ? "已标为看过。" : "已标记 \(plan.episodeIDs.count) 集。"
+            case .failure(let error):
+                completionError = "标记未完成。\(error.localizedDescription) 请核对分集后重试。"
             }
-            guard account.generation == generation, !Task.isCancelled else { return }
-            for id in plan.episodeIDs { episodeTypes[id] = 2 }
-            completionMessage = plan.finishesSubject ? "已标为看过。" : "已标记 \(plan.episodeIDs.count) 集。"
-        } catch {
-            guard account.generation == generation, !Task.isCancelled else { return }
-            completionError = "标记未完成。\(error.localizedDescription) 请核对分集后重试。"
         }
     }
 
-    private func episodeProgressUpdate(_ changes: [Int: Bool]) -> EpisodeProgressUpdate {
-        EpisodeProgressUpdate(watchedIDs: Set(episodeTypes.compactMap { $0.value == 2 ? $0.key : nil }), changes: changes)
+    private var watchedEpisodeIDs: Set<Int> {
+        Set(displayedEpisodeTypes.compactMap { $0.value == 2 ? $0.key : nil })
     }
 
     private func saveReview(_ edit: CollectionEdit) async -> String? {
-        guard canEditCollection, let status = collection?.type else {
+        guard let status = collectionStatus else {
             return "请先连接账号并收藏这部番剧。"
         }
-        writing = true
-        writeError = nil
-        defer { writing = false }
         let generation = account.generation
+        guard canEditCollection, account.beginCollectionWrite(for: subjectID, in: generation) else {
+            return "正在更新这部番剧，请稍后再试。"
+        }
+        defer { account.endCollectionWrite(for: subjectID, in: generation) }
+        writeError = nil
         do {
             try await account.api.save(edit, subjectID: subjectID)
             account.collectionChanged(subjectID: subjectID, categories: [status], in: generation)

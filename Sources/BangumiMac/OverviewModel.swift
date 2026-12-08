@@ -5,13 +5,13 @@ import Observation
 @Observable
 final class OverviewModel {
     private(set) var snapshot: OverviewSnapshot?
-    private(set) var cachedWatching: [OverviewSnapshot.Followed] = []
+    private(set) var cachedWatching: CollectionSnapshot?
     private(set) var loading = false
     private(set) var error: String?
     private var requestID = UUID()
 
-    func refresh(account: AccountSession, days: [String], force: Bool = false) async {
-        guard let day = days.first, let user = account.user, !Task.isCancelled else { return }
+    func refresh(account: AccountSession, today: String, days: [String], force: Bool = false) async {
+        guard let user = account.user, !Task.isCancelled else { return }
         let generation = account.generation
         let revision = account.collectionRevision
         let request = UUID()
@@ -34,7 +34,7 @@ final class OverviewModel {
         if snapshot?.hasCollectionStatuses != true {
             let watching = await cache.read(.init(username: user.username, type: .watching))
             guard isCurrent() else { return }
-            cachedWatching = (watching?.items ?? []).map { .init($0, status: .watching) }
+            cachedWatching = watching
         }
 
         let now = Date.now
@@ -69,9 +69,11 @@ final class OverviewModel {
 
         guard isCurrent(), var overview = snapshot, let followed = overview.followed else { return }
         let previous = overview.updates
-        if !force, let previous, previous.day == day, previous.upcoming != nil, !previous.incomplete,
+        let otherDays = days.filter { $0 != today }
+        if !force, let previous, previous.day == today, previous.upcoming != nil, !previous.incomplete,
+           otherDays.allSatisfy({ previous.upcoming?[$0] != nil }),
            now.timeIntervalSince(previous.checkedAt) < 30 * 60 { return }
-        let updates = await Self.scheduledUpdates(day: day, upcoming: Array(days.dropFirst()), now: now,
+        let updates = await Self.scheduledUpdates(day: today, upcoming: otherDays, now: now,
                                                 followed: followed, previous: previous)
         guard isCurrent() else { return }
         overview.updates = updates
@@ -114,7 +116,7 @@ final class OverviewModel {
         let calendar = try? await api.calendar()
         let scheduled = Set((calendar ?? []).flatMap(\.items).map(\.id))
         let recent = OverviewDate.day(now.addingTimeInterval(-180 * 24 * 60 * 60))
-        let lastDay = days.last ?? day
+        let lastDay = days.max() ?? day
         let previousIDs = Set(days.flatMap { previous?.titles(on: $0) ?? [] }.map(\.id))
         let candidates = followed.filter { title in
             scheduled.contains(title.id) || previousIDs.contains(title.id) ||

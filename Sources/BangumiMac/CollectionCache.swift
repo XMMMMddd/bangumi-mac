@@ -25,6 +25,10 @@ struct CollectionSnapshot: Codable, Sendable {
         refreshedAt > lastEdit && now.timeIntervalSince(refreshedAt) < Self.refreshInterval
     }
 
+    func visibleItems(in type: CollectionStatus, edits: CollectionEdits, now: Date = .now) -> [CachedCollectionRow] {
+        items.filter { (edits.confirmedStatus(forSubject: $0.id, readAt: refreshedAt, now: now) ?? type) == type }
+    }
+
     mutating func append(_ page: BangumiPage<AnimeCollection>) throws {
         guard page.offset == nextOffset, page.total >= 0,
               !page.data.isEmpty || page.offset >= page.total else { throw BangumiAPI.Failure.invalidData }
@@ -153,10 +157,13 @@ final class CollectionResults {
         }
 
         let cache = CollectionCache.shared
-        let stored = await cache.read(key)
-        guard isCurrent() else { return }
-        snapshot = stored ?? snapshot
+        if snapshot == nil {
+            let stored = await cache.read(key)
+            guard isCurrent() else { return }
+            snapshot = stored
+        }
         let api = account.api
+        var replacement: CollectionSnapshot?
 
         do {
             if mode == .refresh || snapshot?.isFresh(after: editedAt) != true {
@@ -168,18 +175,21 @@ final class CollectionResults {
                     try updated.append(page)
                     if updated.items.count >= count { break }
                 }
-                snapshot = updated
-                await cache.store(updated, for: key)
+                replacement = updated
             }
-            if mode == .nextPage, isCurrent(), var updated = snapshot, let offset = updated.nextOffset {
+            if mode == .nextPage, var updated = replacement ?? snapshot, let offset = updated.nextOffset {
                 let page = try await api.collection(for: user, type: type, offset: offset)
                 guard isCurrent() else { return }
                 try updated.append(page)
-                snapshot = updated
-                await cache.store(updated, for: key)
+                replacement = updated
             }
         } catch {
-            if isCurrent() { self.error = error.localizedDescription }
+            guard isCurrent() else { return }
+            self.error = error.localizedDescription
+        }
+        if let replacement {
+            snapshot = replacement
+            await cache.store(replacement, for: key)
         }
     }
 }

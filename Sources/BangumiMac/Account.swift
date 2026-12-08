@@ -73,6 +73,8 @@ private actor TokenKeychain {
 @MainActor
 @Observable
 final class AccountSession {
+    enum CollectionWrite { case editing, completing }
+
     enum LoginRecovery {
         case notStarted, complete, retry, authorize, missing, expired
     }
@@ -90,6 +92,8 @@ final class AccountSession {
     private(set) var generation = 0
     private(set) var collectionRevision = 0
     private(set) var collectionEdits = CollectionEdits()
+    private(set) var collectionWrites: [Int: CollectionWrite] = [:]
+    @ObservationIgnored private var collectionWriteWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
     private var token: String?
     private let keychain = TokenKeychain()
 
@@ -198,16 +202,63 @@ final class AccountSession {
         }
     }
 
-    func collectionChanged(subjectID: Int, categories: Set<CollectionStatus>, progress: EpisodeProgressUpdate? = nil,
-                           in generation: Int) {
-        guard self.generation == generation, user != nil else { return }
-        if let progress { collectionEdits.record(progress, forSubject: subjectID, at: .now) }
-        collectionsChanged([subjectID: categories], in: generation)
+    func beginCollectionWrite(for subjectID: Int, in generation: Int, kind: CollectionWrite = .editing) -> Bool {
+        guard self.generation == generation, user != nil, collectionWrites[subjectID] == nil else { return false }
+        collectionWrites[subjectID] = kind
+        return true
     }
 
-    func collectionsChanged(_ edits: [Int: Set<CollectionStatus>], in generation: Int) {
-        guard !edits.isEmpty, self.generation == generation, let user else { return }
-        collectionEdits.record(edits, at: .now)
+    func waitForCollectionWrite(for subjectID: Int, in generation: Int) async -> Bool {
+        while self.generation == generation, user != nil, !Task.isCancelled {
+            if beginCollectionWrite(for: subjectID, in: generation) { return true }
+            await withCheckedContinuation { waiter in
+                collectionWriteWaiters[subjectID, default: []].append(waiter)
+            }
+        }
+        return false
+    }
+
+    func endCollectionWrite(for subjectID: Int, in generation: Int) {
+        guard self.generation == generation else { return }
+        collectionWrites.removeValue(forKey: subjectID)
+        collectionWriteWaiters.removeValue(forKey: subjectID)?.forEach { $0.resume() }
+    }
+
+    func completeEpisodes(_ plan: EpisodeCompletion, subjectID: Int, watchedIDs: Set<Int>,
+                          onCompletion: @escaping (Result<Void, Error>) -> Void) {
+        let generation = generation
+        guard let user, beginCollectionWrite(for: subjectID, in: generation, kind: .completing) else { return }
+        let api = api
+        let status = collectionEdits.confirmedStatus(forSubject: subjectID)
+        Task {
+            let result: Result<Void, Error>
+            do {
+                try await api.completeEpisodes(plan.episodeIDs, subjectID: subjectID, user: user,
+                                               finish: plan.finishesSubject, confirmedStatus: status) {
+                    self.generation == generation && !Task.isCancelled
+                } onChange: { categories, completed, status in
+                    let changes = Dictionary(uniqueKeysWithValues: completed.map { ($0, true) })
+                    let progress = completed.isEmpty ? nil : EpisodeProgressUpdate(watchedIDs: watchedIDs, changes: changes)
+                    collectionChanged(subjectID: subjectID, categories: categories, progress: progress,
+                                      status: status, in: generation)
+                }
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            endCollectionWrite(for: subjectID, in: generation)
+            guard self.generation == generation else { return }
+            onCompletion(result)
+        }
+    }
+
+    func collectionChanged(subjectID: Int, categories: Set<CollectionStatus>, progress: EpisodeProgressUpdate? = nil,
+                           status: CollectionStatus? = nil, in generation: Int) {
+        guard self.generation == generation, let user else { return }
+        let now = Date.now
+        if let progress { collectionEdits.record(progress, forSubject: subjectID, at: now) }
+        if let status { collectionEdits.record(status, forSubject: subjectID, at: now) }
+        collectionEdits.record([subjectID: categories], at: now)
         if let data = try? JSONEncoder().encode(collectionEdits) {
             UserDefaults.standard.set(data, forKey: collectionEditsKey(user))
         }
@@ -241,8 +292,14 @@ final class AccountSession {
         self.user = user
         self.token = token
         collectionEdits = user.map(savedCollectionEdits(for:)) ?? CollectionEdits()
+        collectionWrites.removeAll()
         error = nil
         generation += 1
+        let waiters = collectionWriteWaiters
+        collectionWriteWaiters.removeAll()
+        for subjectWaiters in waiters.values {
+            for waiter in subjectWaiters { waiter.resume() }
+        }
     }
 }
 

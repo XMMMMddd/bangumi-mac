@@ -1,13 +1,21 @@
 # Bangumi Mac
 
-一个原生 macOS 追番客户端。
+![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-blue?logo=apple)
+![Arch](https://img.shields.io/badge/arch-Apple%20Silicon%20%7C%20Intel-lightgrey)
+![Swift](https://img.shields.io/badge/Swift-6-orange?logo=swift&logoColor=white)
+[![GitHub Release](https://img.shields.io/github/v/release/XMMMMddd/bangumi-mac)](https://github.com/XMMMMddd/bangumi-mac/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/XMMMMddd/bangumi-mac/total)](https://github.com/XMMMMddd/bangumi-mac/releases)
+[![License](https://img.shields.io/github/license/XMMMMddd/bangumi-mac)](LICENSE)
 
-- 浏览 Bangumi 每日放送，按中文名或原名搜索番剧，查看详情与分集。
-- 连接账号后，管理「在看、想看、看过、搁置、抛弃」，逐集标记或撤销「看过」。
-- 在动画详情点「全部看完」，批量标记已播出的正片。确认正片已全部播出时，收藏状态也会更新为「看过」。
-- 在动画详情阅读 Bangumi 公开短评，编辑自己的评分和短评，或用番名在 B 站搜索。
+一个为 macOS 原生体验打造的 SwiftUI 追番客户端——把 Bangumi 追番管理、放送日程、季度观看统计和 B 站自动点格子收进轻巧的桌面应用与菜单栏里。
 
-Chrome 扩展会读取国内 B 站番剧播放页的分集与实际播放区间，并在达到同步条件后将观看记录交给 Mac App。
+## 主要特性
+
+- **追番看板与放送日程**：一屏查看「继续观看」进度条、每日放送时间表以及季度/全部观看统计。
+- **完整追番管理**：浏览每日放送，按中文名或原名搜索番剧，查看详情、分集与公开短评；连接账号后管理「在看、想看、看过、搁置、抛弃」，支持逐集标记、一键「全部看完」与评分短评。
+- **B 站看番自动点格子**：配合随附 Chrome 扩展统计真实播放进度，自动对齐番剧与投稿分集并同步到 Bangumi，未收藏条目可自动加入「在看」。
+- **手机/网页观看历史同步与追番导入**：自动筛查 B 站观看历史送入「待确认」，已确认过的番剧后续分集可自动同步；支持从 B 站「追番追剧」页面一键核对导入。
+- **原生与离线友好**：支持 Apple Silicon 与 Intel 双架构、菜单栏快速控制、登录时启动、系统钥匙串令牌存储、封面图片镜像以及本地缓存。
 
 ## 安装
 
@@ -51,7 +59,7 @@ App 运行时可从 macOS 菜单栏查看待同步队列和最近同步的分集
 
 个人投稿的多 P 番剧和标题中有明确集号的单集投稿也可自动记录。确认为连续剧集的多 P 投稿，如果一集长于 24 分钟，就只统计前 24 分钟，默认累计看满其中的 12 分钟后提交。其他可自动识别的投稿以实际时长为基准。合并集、拆分集和拆成多个 P 的电影或剧场版可在 App 内人工核对。
 
-手机和 Chrome 登录同一个 B 站账号后，扩展会在 Chrome 启动时自动筛查最近 90 条观看历史，并每隔约 5 分钟检查更新。已看完或断点达到观看比例的动画会送到 Mac App 的「待确认」。Dock 图标有红色数字时，点击图标即可打开「待确认」，核对后点「确认看过」。从历史读到的断点只用于筛选。如果 B 站只保留了最近一集的记录，扩展只会列出那一集。
+手机和 Chrome 登录同一个 B 站账号后，扩展会在 Chrome 启动时自动筛查最近 90 条观看历史，并每隔约 5 分钟检查更新。已看完或断点达到观看比例的动画会送到 Mac App 的「待确认」。Dock 图标有红色数字时，点击图标即可打开「待确认」，核对后点「确认看过」。同一部动画或之前已确认过对应的番剧，之后从历史读到的新分集会自动同步，无需每集再确认。从历史读到的断点只用于筛选。如果 B 站只保留了最近一集的记录，扩展只会列出那一集。
 
 在 Chrome 中打开自己的 B 站「追番追剧」页面，可通过扩展读取追番列表，再到 Mac App 的「导入 B 站追番」核对并导入。
 

@@ -35,7 +35,7 @@ struct OverviewSnapshot: Codable, Sendable {
 
         var hasViewingProgress: Bool { status == .watched || (watchedEpisodes ?? 0) > 0 }
 
-        func hasProgressToResume(watchedEpisodes: Int) -> Bool {
+        func hasProgressToResume(watchedEpisodes: Int, status: CollectionStatus?) -> Bool {
             guard status == .watching, watchedEpisodes > 0 else { return false }
             return episodeCount.map { watchedEpisodes < $0 } ?? true
         }
@@ -151,13 +151,13 @@ struct OverviewSnapshot: Codable, Sendable {
     }()
 }
 
-struct OverviewDate: Identifiable {
+struct OverviewDate: Identifiable, Equatable {
     let date: Date
     let id: String
 
-    static func nextSevenDays(from date: Date = .now, calendar: Calendar = .current) -> [Self] {
+    static func scheduleDays(from date: Date = .now, calendar: Calendar = .current) -> [Self] {
         let start = calendar.startOfDay(for: date)
-        return (0..<7).compactMap { offset in
+        return (-7..<14).compactMap { offset in
             guard let next = calendar.date(byAdding: .day, value: offset, to: start) else { return nil }
             return Self(date: next, id: day(next, in: calendar.timeZone))
         }

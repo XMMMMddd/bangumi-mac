@@ -20,12 +20,19 @@ final class WatchSync {
         let aligned: Bool?
     }
 
+    private struct HistoryApprovals: Codable, Equatable {
+        var bindings: Set<String> = []
+        var uploadSeries: Set<String> = []
+        var subjects: Set<Int> = []
+    }
+
     private enum UploadIdentity {
         case rememberedTitle, confirmedSubject
     }
 
     private static let uploadSeriesKey = "watchSync.uploadSeries"
     private static let videoBindingPrefix = "watchSync.bilibili."
+    private static let historyApprovalsPrefix = "watchSync.historyConfirmed."
 
     enum Stage {
         case waiting
@@ -61,6 +68,7 @@ final class WatchSync {
         let file: URL
         var event: WatchEvent
         var episode: BilibiliEpisode?
+        var matchedSubjectID: Int?
         var chosenMatch: WatchMatch?
         var stage: Stage = .waiting
         var retryAfter = Date.distantPast
@@ -146,7 +154,8 @@ final class WatchSync {
         for id in items.map(\.id) {
             guard account.generation == version, !Task.isCancelled else { break }
             guard let item = items.first(where: { $0.id == id }) else { continue }
-            guard item.needsHistoryApproval || item.event.manual == true ||
+            let needsApproval = needsHistoryApproval(item, user: user)
+            guard needsApproval || item.event.manual == true ||
                   item.event.historyApproved == true || automaticSyncEnabled else { continue }
             switch item.stage {
             case .waiting where item.retryAfter <= .now:
@@ -162,7 +171,6 @@ final class WatchSync {
     }
 
     func retry(account: AccountSession) async {
-        guard !running else { return }
         for index in items.indices {
             switch items[index].stage {
             case .retry, .waiting: items[index].retryAfter = .distantPast
@@ -172,6 +180,16 @@ final class WatchSync {
             default: break
             }
         }
+        guard !running else { return }
+        await scan(account: account)
+    }
+
+    func retry(_ item: Item, account: AccountSession) async {
+        guard let index = items.firstIndex(where: { $0.id == item.id }),
+              case .retry = items[index].stage else { return }
+        items[index].stage = .waiting
+        items[index].retryAfter = .distantPast
+        guard !running else { return }
         await scan(account: account)
     }
 
@@ -203,20 +221,15 @@ final class WatchSync {
                 titles[uploadKey, default: []].insert(subjectID)
                 settings.set(try? JSONEncoder().encode(titles), forKey: Self.uploadSeriesKey)
             }
-            for index in items.indices where items[index].id != item.id {
-                guard items[index].event.bindingID == item.event.bindingID ||
-                    (uploadKey != nil && items[index].episode?.uploadSeriesKey == uploadKey) else { continue }
-                switch items[index].stage {
-                case .needsMatch, .needsHistoryConfirmation:
-                    items[index].stage = .waiting
-                    items[index].retryAfter = .distantPast
-                default: break
-                }
-            }
+            rememberHistoryApproval(bindingID: live.event.bindingID, uploadSeriesKey: uploadKey,
+                                    subjectID: subjectID, user: user)
+            requeuePendingHistory(matching: live, episode: details, subjectID: subjectID,
+                                  user: user, excluding: item.id, includeNeedsMatch: true)
         }
         let version = account.generation
-        update(item.id) { $0.stage = .examining; $0.chosenMatch = match }
-        await apply(match, to: item, details: details, user: user, account: account, generation: version)
+        update(item.id) { $0.stage = .examining; $0.chosenMatch = match; $0.matchedSubjectID = subjectID }
+        await apply(match, to: live, details: details, user: user, account: account, generation: version)
+        if remember { await scan(account: account) }
     }
 
     func confirmHistory(_ item: Item, account: AccountSession) async {
@@ -225,10 +238,16 @@ final class WatchSync {
               case .needsHistoryConfirmation = live.stage else { return }
         do {
             let approved = try inbox.approveHistory(at: item.file)
+            rememberHistoryApproval(bindingID: live.event.bindingID,
+                                    uploadSeriesKey: live.episode?.uploadSeriesKey,
+                                    subjectID: live.matchedSubjectID, user: user)
             update(item.id) { $0.event = approved; $0.stage = .examining }
+            requeuePendingHistory(matching: live, episode: live.episode, subjectID: live.matchedSubjectID,
+                                  user: user, excluding: item.id)
             actionError = nil
             guard let updated = items.first(where: { $0.id == item.id }) else { return }
             await sync(updated, user: user, account: account, generation: account.generation)
+            await scan(account: account)
         } catch {
             actionError = error.localizedDescription
         }
@@ -240,8 +259,8 @@ final class WatchSync {
         update(item.id) { $0.stage = .examining }
         let version = account.generation
         do {
-            try await mark(subjectID: subjectID, episodeID: episodeID, item: live, user: user,
-                           account: account, generation: version, addToWatching: true)
+            try await mark(subjectID: subjectID, episodeID: episodeID, item: live, details: live.episode,
+                           user: user, account: account, generation: version, addToWatching: true)
         } catch {
             if account.generation == version {
                 update(item.id) { $0.stage = .needsCollection(subjectID: subjectID, episodeID: episodeID) }
@@ -288,6 +307,11 @@ final class WatchSync {
             else { details = try await bilibili.resolve(item.event) }
             guard account.generation == generation else { return }
             update(item.id) { $0.episode = details }
+            if !automaticSyncEnabled && item.event.manual != true && item.event.historyApproved != true &&
+               !needsHistoryApproval(item, episode: details, user: user) {
+                update(item.id) { $0.stage = .waiting }
+                return
+            }
 
             let mapped = details.mediaID.flatMap { BilibiliFollowImport.mappedTarget(mediaID: $0) }
                 .map { WatchMatch(subjectID: $0.id) }
@@ -311,8 +335,9 @@ final class WatchSync {
                 await apply(match, to: item, details: details, user: user, account: account, generation: generation,
                             uploadIdentity: knownSubject ? .confirmedSubject : nil)
             } else {
+                let needsApproval = needsHistoryApproval(item, episode: details, user: user)
                 update(item.id) {
-                    $0.stage = item.needsHistoryApproval ? .needsHistoryConfirmation : .needsMatch(page.data)
+                    $0.stage = needsApproval ? .needsHistoryConfirmation : .needsMatch(page.data)
                 }
             }
         } catch BilibiliEpisodes.Failure.episodeNotFound {
@@ -322,7 +347,7 @@ final class WatchSync {
             guard account.generation == generation else { return }
             update(item.id) { $0.stage = .unsupported(BilibiliEpisodes.Failure.notFullEpisode.localizedDescription) }
         } catch {
-            if account.generation == generation { delay(item, error: error) }
+            if account.generation == generation { delay(item, user: user, error: error) }
         }
     }
 
@@ -333,9 +358,16 @@ final class WatchSync {
             let series = try await searchAPI.anime(match.subjectID)
             guard account.generation == generation else { return }
             guard series.type == 2 else {
-                update(item.id) { $0.stage = item.needsHistoryApproval ? .needsHistoryConfirmation : .needsMatch([series]) }
+                let needsApproval = needsHistoryApproval(item, episode: details, subjectID: series.id, user: user)
+                if !needsApproval && !automaticSyncEnabled && item.event.manual != true &&
+                   item.event.historyApproved != true {
+                    update(item.id) { $0.stage = .waiting }
+                    return
+                }
+                update(item.id) { $0.stage = needsApproval ? .needsHistoryConfirmation : .needsMatch([series]) }
                 return
             }
+            update(item.id) { $0.matchedSubjectID = series.id }
             let episodes = try await searchAPI.episodes(for: series.id)
             guard account.generation == generation else { return }
             let aligned = uploadIdentity == .rememberedTitle ? nil :
@@ -344,38 +376,50 @@ final class WatchSync {
                 match.targetInAnotherUpload(for: item.sourceEpisodeID, details: details, series: series,
                                             episodes: episodes, needsCanonicalTitle: identity == .confirmedSubject)
             }
-            if item.needsHistoryApproval || target == nil {
+            let needsApproval = needsHistoryApproval(item, episode: details, subjectID: series.id, user: user)
+            if needsApproval || target == nil {
                 let watched = try await account.api.hasWatched(subjectID: series.id, episodeID: target?.id, user: user)
                 guard account.generation == generation else { return }
                 if watched {
+                    recordConfirmedHistoryIfNeeded(for: item, episode: details, subjectID: series.id, user: user)
                     rememberWatched(item, subjectID: series.id, episodeID: target?.id, user: user)
                     try discardRepeat(item)
                     return
                 }
-                if item.needsHistoryApproval {
+                if needsApproval {
                     update(item.id) { $0.stage = .needsHistoryConfirmation }
                     return
                 }
+            }
+            if !automaticSyncEnabled && item.event.manual != true && item.event.historyApproved != true {
+                update(item.id) { $0.stage = .waiting }
+                return
             }
             guard let target else {
                 update(item.id) { $0.stage = .needsMatch([series]); $0.chosenMatch = nil }
                 return
             }
-            try await mark(subjectID: series.id, episodeID: target.id, item: item, user: user,
+            try await mark(subjectID: series.id, episodeID: target.id, item: item, details: details, user: user,
                            account: account, generation: generation, addToWatching: autoAdd)
         } catch {
-            if account.generation == generation { delay(item, error: error) }
+            if account.generation == generation { delay(item, user: user, error: error) }
         }
     }
 
-    private func mark(subjectID: Int, episodeID: Int, item: Item, user: BangumiUser, account: AccountSession,
-                      generation: Int, addToWatching: Bool) async throws {
+    private func mark(subjectID: Int, episodeID: Int, item: Item, details: BilibiliEpisode?, user: BangumiUser,
+                      account: AccountSession, generation: Int, addToWatching: Bool) async throws {
+        guard await account.waitForCollectionWrite(for: subjectID, in: generation) else { return }
+        defer { account.endCollectionWrite(for: subjectID, in: generation) }
+        let edits = account.collectionEdits
         let result = try await account.api.syncWatchedEpisode(subjectID: subjectID, episodeID: episodeID,
                                                               user: user, addToWatching: addToWatching,
-                                                              setWatching: item.event.manual == true) {
-            account.generation == generation
-        } onChange: { categories, progress in
-            account.collectionChanged(subjectID: subjectID, categories: categories, progress: progress, in: generation)
+                                                              setWatching: item.event.manual == true,
+                                                              confirmedStatus: edits.confirmedStatus(forSubject: subjectID),
+                                                              confirmedEpisodes: edits.recentProgress(forSubject: subjectID)?.update.changes ?? [:]) {
+            account.generation == generation && !Task.isCancelled
+        } onChange: { categories, progress, status in
+            account.collectionChanged(subjectID: subjectID, categories: categories, progress: progress,
+                                      status: status, in: generation)
         }
         guard account.generation == generation else { return }
         switch result {
@@ -384,12 +428,14 @@ final class WatchSync {
             update(item.id) { $0.stage = .needsCollection(subjectID: subjectID, episodeID: episodeID) }
             return
         case .alreadyWatched:
+            recordConfirmedHistoryIfNeeded(for: item, episode: details, subjectID: subjectID, user: user)
             rememberWatched(item, subjectID: subjectID, episodeID: episodeID, user: user)
             try discardRepeat(item)
             return
         case .synced: break
         }
 
+        recordConfirmedHistoryIfNeeded(for: item, episode: details, subjectID: subjectID, user: user)
         rememberWatched(item, subjectID: subjectID, episodeID: episodeID, user: user)
         try inbox.remove(item.file)
         var finished = items.first(where: { $0.id == item.id }) ?? item
@@ -423,11 +469,88 @@ final class WatchSync {
         }
     }
 
-    private func delay(_ item: Item, error: Error) {
+    private func delay(_ item: Item, user: BangumiUser, error: Error) {
+        let live = items.first(where: { $0.id == item.id }) ?? item
+        let needsApproval = needsHistoryApproval(live, user: user)
         update(item.id) {
-            $0.stage = item.needsHistoryApproval ? .waiting : .retry(error.localizedDescription)
+            $0.stage = needsApproval ? .waiting : .retry(error.localizedDescription)
             $0.retryAfter = .now.addingTimeInterval(120)
         }
+    }
+
+    private func needsHistoryApproval(_ item: Item, episode: BilibiliEpisode? = nil,
+                                      subjectID: Int? = nil, user: BangumiUser) -> Bool {
+        guard item.needsHistoryApproval else { return false }
+        let approvals = historyApprovals(for: user)
+        if approvals.bindings.contains(item.event.bindingID) ||
+            rememberedMatch(for: item.event) != nil {
+            return false
+        }
+        let resolvedEpisode = episode ?? item.episode
+        if let uploadKey = resolvedEpisode?.uploadSeriesKey {
+            if approvals.uploadSeries.contains(uploadKey) { return false }
+            if (rememberedUploadSeries[uploadKey]?.count ?? 0) == 1 { return false }
+        }
+        if let subjectID {
+            if approvals.subjects.contains(subjectID) || hasRememberedBinding(for: subjectID) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func recordConfirmedHistoryIfNeeded(for item: Item, episode: BilibiliEpisode?,
+                                                subjectID: Int, user: BangumiUser) {
+        guard item.event.historyApproved == true else { return }
+        let resolvedEpisode = episode ?? items.first(where: { $0.id == item.id })?.episode ?? item.episode
+        rememberHistoryApproval(bindingID: item.event.bindingID,
+                                uploadSeriesKey: resolvedEpisode?.uploadSeriesKey,
+                                subjectID: subjectID, user: user)
+        requeuePendingHistory(matching: item, episode: resolvedEpisode, subjectID: subjectID,
+                              user: user, excluding: item.id)
+    }
+
+    private func requeuePendingHistory(matching item: Item, episode: BilibiliEpisode? = nil,
+                                       subjectID: Int? = nil, user: BangumiUser,
+                                       excluding excludedID: URL, includeNeedsMatch: Bool = false) {
+        let uploadKey = (episode ?? item.episode)?.uploadSeriesKey
+        for index in items.indices where items[index].id != excludedID {
+            let candidate = items[index]
+            let matchesBinding = candidate.event.bindingID == item.event.bindingID
+            let matchesUpload = uploadKey != nil && candidate.episode?.uploadSeriesKey == uploadKey
+            let matchesSubject = subjectID != nil && candidate.matchedSubjectID == subjectID
+            guard matchesBinding || matchesUpload || matchesSubject else { continue }
+            switch candidate.stage {
+            case .needsHistoryConfirmation:
+                items[index].stage = .waiting
+                items[index].retryAfter = .distantPast
+            case .needsMatch where includeNeedsMatch:
+                items[index].stage = .waiting
+                items[index].retryAfter = .distantPast
+            default:
+                break
+            }
+        }
+    }
+
+    private func historyApprovalsKey(_ user: BangumiUser) -> String {
+        Self.historyApprovalsPrefix + user.username
+    }
+
+    private func historyApprovals(for user: BangumiUser) -> HistoryApprovals {
+        settings.data(forKey: historyApprovalsKey(user))
+            .flatMap { try? JSONDecoder().decode(HistoryApprovals.self, from: $0) } ?? HistoryApprovals()
+    }
+
+    private func rememberHistoryApproval(bindingID: String? = nil, uploadSeriesKey: String? = nil,
+                                         subjectID: Int? = nil, user: BangumiUser) {
+        var approvals = historyApprovals(for: user)
+        let before = approvals
+        if let bindingID { approvals.bindings.insert(bindingID) }
+        if let uploadSeriesKey { approvals.uploadSeries.insert(uploadSeriesKey) }
+        if let subjectID { approvals.subjects.insert(subjectID) }
+        guard approvals != before, let data = try? JSONEncoder().encode(approvals) else { return }
+        settings.set(data, forKey: historyApprovalsKey(user))
     }
 
     private func update(_ id: URL, change: (inout Item) -> Void) {

@@ -45,6 +45,9 @@ struct WatchSyncView: View {
                                     case .needsCollection:
                                         Button("加入在看并同步") { Task { await sync.collectAndSync(item, account: account) } }
                                             .disabled(account.user == nil)
+                                    case .retry:
+                                        Button("重试") { Task { await sync.retry(item, account: account) } }
+                                            .disabled(account.user == nil)
                                     case .examining:
                                         ProgressView().controlSize(.small)
                                     default:

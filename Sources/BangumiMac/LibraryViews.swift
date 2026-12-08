@@ -42,6 +42,8 @@ struct CollectionView: View {
     let type: CollectionStatus
 
     var body: some View {
+        let snapshot = results.snapshot
+        let items = snapshot?.visibleItems(in: type, edits: account.collectionEdits) ?? []
         Group {
             if account.user == nil && account.busy {
                 ProgressView()
@@ -54,22 +56,26 @@ struct CollectionView: View {
                     SettingsLink { Text("打开账号设置") }
                         .buttonStyle(.borderedProminent)
                 }
-            } else if let snapshot = results.snapshot, !snapshot.items.isEmpty {
+            } else if !items.isEmpty || snapshot?.nextOffset != nil {
                 List {
-                    ForEach(snapshot.items) { item in
+                    ForEach(items) { item in
                         NavigationLink(value: item.id) {
                             AnimeRow(anime: item.subject, fallbackID: item.id,
                                      subtitle: type == .watching ? progress(of: item) : nil)
                         }
                     }
                     PaginationRow(loading: results.loading, error: results.error,
-                                  hasMore: snapshot.nextOffset != nil) {
+                                  hasMore: snapshot?.nextOffset != nil) {
                         Task { await load(results.error == nil ? .nextPage : results.retry) }
                     }
                 }
+                .transaction(value: items.map(\.id)) {
+                    $0.animation = nil
+                    $0.disablesAnimations = true
+                }
             } else if let error = results.error {
                 LoadFailure(message: error) { Task { await load(results.retry) } }
-            } else if results.snapshot != nil {
+            } else if snapshot != nil {
                 ContentUnavailableView("暂无\(type.title)的番剧", systemImage: type.icon)
             } else {
                 ProgressView("正在读取收藏…")
@@ -89,10 +95,11 @@ struct CollectionView: View {
     }
 
     private func progress(of item: CachedCollectionRow) -> String {
+        let watched = account.collectionEdits.recentProgress(forSubject: item.id)?.update.watchedIDs?.count ?? item.epStatus
         if let count = item.subject?.episodeCount {
-            return "已看 \(item.epStatus) / \(count) 集"
+            return "已看 \(watched) / \(count) 集"
         }
-        return "已看 \(item.epStatus) 集"
+        return "已看 \(watched) 集"
     }
 
     private func load(_ mode: CollectionResults.Load = .automatic) async {

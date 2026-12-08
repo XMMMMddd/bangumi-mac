@@ -144,16 +144,20 @@ final class BilibiliFollowImport {
         error = nil
         let expectedGeneration = account.generation
         let api = account.api
-        var updated: [Int: Set<CollectionStatus>] = [:]
         defer {
             busy = false
             progress = nil
-            account.collectionsChanged(updated, in: expectedGeneration)
         }
         for (index, row) in additions.enumerated() {
             guard let target = row.target, account.generation == expectedGeneration, !Task.isCancelled else { return }
             progress = "正在导入 \(index + 1) / \(additions.count) · \(row.source.title)"
             do {
+                guard await account.waitForCollectionWrite(for: target.id, in: expectedGeneration) else { return }
+                defer { account.endCollectionWrite(for: target.id, in: expectedGeneration) }
+                if let status = account.collectionEdits.confirmedStatus(forSubject: target.id) {
+                    existing[target.id] = status
+                    continue
+                }
                 let collection = try await api.collection(for: user, subjectID: target.id)
                 guard account.generation == expectedGeneration, !Task.isCancelled else { return }
                 if let collection {
@@ -163,7 +167,8 @@ final class BilibiliFollowImport {
                 try await api.save(CollectionEdit(type: row.status, private: true), subjectID: target.id, creating: true)
                 guard account.generation == expectedGeneration else { return }
                 imported.insert(target.id)
-                updated[target.id] = [row.status]
+                account.collectionChanged(subjectID: target.id, categories: [row.status],
+                                          status: row.status, in: expectedGeneration)
             } catch {
                 self.error = "导入「\(row.source.title)」时暂停。\(error.localizedDescription) 可以从剩余条目重试。"
                 return

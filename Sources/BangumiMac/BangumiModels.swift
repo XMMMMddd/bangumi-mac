@@ -47,6 +47,32 @@ struct Anime: Codable, Identifiable, Sendable {
         let large: URL?
         let common: URL?
         let small: URL?
+
+        enum CodingKeys: String, CodingKey { case large, common, small }
+
+        init(large: URL? = nil, common: URL? = nil, small: URL? = nil) {
+            self.large = large
+            self.common = common
+            self.small = small
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            large = Self.decodeURL(from: container, forKey: .large)
+            common = Self.decodeURL(from: container, forKey: .common)
+            small = Self.decodeURL(from: container, forKey: .small)
+        }
+
+        private static func decodeURL(from container: KeyedDecodingContainer<Artwork.CodingKeys>,
+                                      forKey key: Artwork.CodingKeys) -> URL? {
+            guard let raw = try? container.decodeIfPresent(String.self, forKey: key) else {
+                return try? container.decodeIfPresent(URL.self, forKey: key)
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let url = URL(string: trimmed),
+                  let scheme = url.scheme, !scheme.isEmpty else { return nil }
+            return url
+        }
     }
 
     struct Rating: Codable, Sendable {

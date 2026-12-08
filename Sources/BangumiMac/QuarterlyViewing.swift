@@ -57,11 +57,11 @@ struct DatedEpisodeProgress: Codable, Sendable {
                             confirmed: CollectionEdits.ConfirmedProgress?, now: Date = .now) -> Int {
         if let cached, let ids = cached.markedEpisodeIDs, cached.matches(title, now: now) {
             if let confirmed, cached.checkedAt <= confirmed.date || !confirmed.agrees(with: ids) {
-                return confirmed.update.watchedIDs.count
+                return confirmed.update.watchedIDs?.count ?? EpisodeProgressUpdate.applying(confirmed.update.changes, to: ids).count
             }
             return ids.count
         }
-        return confirmed?.update.watchedIDs.count ?? title.watchedEpisodes ?? 0
+        return confirmed?.update.watchedIDs?.count ?? title.watchedEpisodes ?? 0
     }
 }
 
